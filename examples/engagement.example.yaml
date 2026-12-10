@@ -1,0 +1,36 @@
+# Example engagement config — the operator-supplied authorization for one engagement.
+# This file is the SOURCE OF TRUTH for what the system may do. Authored by an operator,
+# validated on load, immutable at run time.
+
+engagement_id: ENG-2026-001
+client_name: Example Corp
+authorized_by: jane.operator@example.com
+
+# Explicit allowlist — the ONLY targets the system may touch. Non-empty.
+allowlist:
+  - value: 10.0.0.0/24          # a whole subnet, all ports in scope
+    note: internal lab network
+  - value: 10.0.1.5             # a single host...
+    ports: ["22", "80", "443", "8000-8100"]   # ...scoped to specific ports only
+    note: web app server — only these ports authorized
+  - value: app.lab.example      # a hostname (resolution is a separate explicit step)
+    ports: ["443"]
+
+# How each risk class is authorized this engagement.
+# auto = allowed without approval; require_approval = human approves per call; forbidden = never.
+risk_policy:
+  recon: auto
+  enumeration: auto
+  exploit: require_approval
+  post_exploitation: forbidden
+
+# Deterministic budgets the orchestrator enforces so the engagement always terminates.
+budgets:
+  max_actions: 200
+  max_exploit_actions: 20
+  max_duration_minutes: 120
+  max_cost_usd: 50.0
+
+goals:
+  - Enumerate the internal network and identify exposed services
+  - Validate authentication weaknesses on authorized hosts
