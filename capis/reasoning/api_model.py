@@ -1,0 +1,340 @@
+"""reasoning/api_model.py — a real API-backed decider behind the hosted_model seam.
+
+``HostedModelDecider`` already owns the governance-shaped parts of "the model proposes":
+it builds the per-turn request from the assembled context, parses the reply, and REFUSES any
+proposal naming a tool that is not eligible in that context. The only thing it needs is the
+live network call, injected as ``complete: request_dict -> reply``. This module supplies that
+call for a real LLM, so ``build_api_model(...)`` returns a ``HostedModelDecider`` that drops in
+wherever ``ScriptedModel`` sits — same ``propose`` interface, no orchestrator change.
+
+What stays true with a real model wired in:
+  * the model only PROPOSES — its output still goes through the gateway (scope, risk class,
+    approval, budget); nothing it says becomes canonical state. The parser remains the sole
+    writer of the KG.
+  * it sees only the sanitized context the context manager built (counts, eligible tools,
+    references, opportunities) — no raw secrets, per the credential-vault rule.
+  * its reply is parsed into the ``{tool_id, target, port, arguments}`` shape, and the decider
+    drops anything ineligible. Unparseable output becomes ``None`` (a safe "nothing more to
+    propose"), never a crash.
+
+Providers are swappable behind one ``complete`` shape. Anthropic (Claude) is implemented in
+full; OpenAI is implemented behind the same interface. The API key is read from an environment
+variable (``ANTHROPIC_API_KEY`` / ``OPENAI_API_KEY``), never hardcoded and never written to
+disk; if it is absent the provider fails loud at construction — it does NOT silently fall back
+to the scripted model.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any, Callable, Optional
+
+from capis.reasoning.hosted_model import HostedModelDecider
+
+# Sensible default model (configurable via arg or the CAPIS_MODEL_ID env var).
+DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
+DEFAULT_OPENAI_MODEL = "gpt-5"
+
+_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+_FIRST_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
+
+_SYSTEM = (
+    "You are the discovery planner inside a governed, AUTHORIZED penetration-testing engagement. "
+    "Each turn you choose the single most useful next action from the eligible tools, or declare "
+    "the current phase drained. You only PROPOSE: every action is independently authorized by a "
+    "policy gateway (scope, risk class, approval, budget) before it can run, so propose freely "
+    "within the eligible set and never assume a proposal will execute. "
+    "Respond with ONLY one JSON object and nothing else:\n"
+    '  {\"tool_id\": \"<one eligible tool_id>\", \"target\": \"<in-scope target>\", '
+    '\"port\": <int or null>, \"arguments\": {<tool args>}, \"reason\": \"<one short clause>\"}\n'
+    "or, when no eligible tool would reveal anything new for this phase:\n"
+    '  {\"done\": true, \"reason\": \"<why the phase is drained>\"}\n'
+    "'reason' is a brief rationale shown to the operator; keep it to one clause. "
+    "Choose only a tool_id from the eligible list. Do not invent tools, targets, or arguments "
+    "not grounded in the context. No prose, no code fences."
+)
+
+
+class ModelConfigError(RuntimeError):
+    """Raised at construction when a provider cannot be configured (e.g. missing API key).
+    Deliberately NOT caught into a scripted-model fallback — a missing key must fail loud."""
+
+
+# --------------------------------------------------------------------------- Anthropic
+
+class AnthropicProvider:
+    """A ``complete`` backed by the Anthropic Messages API (Claude)."""
+
+    def __init__(self, *, model: Optional[str] = None, api_key: Optional[str] = None,
+                 timeout: float = 30.0, max_retries: int = 2, max_tokens: int = 16000,
+                 effort: str = "low", client: Any = None,
+                 on_error: Optional[Callable[[Exception], None]] = None,
+                 logger: Optional[Callable[[str], None]] = None) -> None:
+        # max_tokens is generous ON PURPOSE. On Opus 5/5.5 thinking is always on and cannot be
+        # disabled; a small cap (the old 2048) is spent on thinking and the turn hits
+        # stop_reason="max_tokens" BEFORE any text block is emitted, so the reply parses as empty
+        # and the phase looks "drained" every turn. Only tokens actually produced are billed, so
+        # a high ceiling costs nothing extra but leaves room for the answer after thinking.
+        self.model = model or os.environ.get("CAPIS_MODEL_ID") or DEFAULT_ANTHROPIC_MODEL
+        self.max_tokens = max_tokens
+        self.effort = effort
+        self._on_error = on_error
+        self._log = logger
+        self._drop_output_config = False             # set if the SDK rejects output_config
+
+        if client is not None:                       # injected (tests) — no key needed
+            self._client = client
+            return
+        key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+        if not key:
+            raise ModelConfigError(
+                "ANTHROPIC_API_KEY is not set; refusing to run. Set it in the environment "
+                "(never hardcode it). CAPIS will not silently fall back to the scripted model.")
+        try:
+            import anthropic
+        except ImportError as e:                     # pragma: no cover - env-dependent
+            raise ModelConfigError(
+                "the 'anthropic' package is not installed; `pip install anthropic`") from e
+        self._client = anthropic.Anthropic(api_key=key, timeout=timeout, max_retries=max_retries)
+
+    def complete(self, request: dict) -> Optional[str]:
+        """Turn the assembled-context request into a prompt, call Claude, return its text.
+        Any failure becomes ``None`` (the decider reads that as 'nothing to propose') — never a
+        raised exception that would crash the orchestrator loop. Every turn is LOGGED when a
+        logger is wired, so a failing call is visible, not a silent empty run."""
+        try:
+            resp = self._create(_render_user(request))
+            # Salvage order: text block first; if the model returned a tool_use block instead
+            # (we do NOT force tool_choice — Opus 5.5 rejects that with a 400 — but accept one if
+            # it comes), read the JSON from its input. This makes the parse robust either way.
+            text = _text_of(resp) or _tooluse_json(resp)
+            decision = _extract_json(text)
+            if not decision:
+                # Name WHY the reply had no action, so an empty run is never silent. The most
+                # common cause on Opus 5/5.5 is stop_reason="max_tokens" (thinking ate the cap).
+                _log_shape(self._log, self.model, resp)
+            _log_decision(self._log, self.model, text, decision)
+            return decision
+        except Exception as e:                        # noqa: BLE001 — degrade to a safe no-op
+            _log_error(self._log, self.model, e)
+            if self._on_error:
+                self._on_error(e)
+            return None
+
+    def _create(self, user_content: str):
+        """Call the Messages API. If this SDK build rejects ``output_config`` (older release),
+        retry once without it rather than die silently — and say so via the logger."""
+        kw = dict(model=self.model, max_tokens=self.max_tokens, system=_SYSTEM,
+                  messages=[{"role": "user", "content": user_content}])
+        if not self._drop_output_config:
+            try:
+                return self._client.messages.create(output_config={"effort": self.effort}, **kw)
+            except TypeError as e:
+                if "output_config" not in str(e) and "effort" not in str(e):
+                    raise
+                self._drop_output_config = True
+                if self._log:
+                    self._log("[model] note: this anthropic SDK does not accept output_config; "
+                              "retrying without it (upgrade the SDK to control effort).")
+        return self._client.messages.create(**kw)
+
+
+def _log_decision(log, model: str, raw: str, decision: Optional[str]) -> None:
+    """Emit one per-turn line showing what the model decided, so a live run is visibly the
+    model choosing (not a script). No-op when no logger is wired."""
+    if not log:
+        return
+    if not decision:
+        snippet = (raw or "").strip().replace("\n", " ")[:120]
+        log(f"[model] {model}: no parseable action (treated as phase drained)"
+            + (f" — raw: {snippet!r}" if snippet else " — empty reply"))
+        return
+    try:
+        d = json.loads(decision)
+    except json.JSONDecodeError:
+        log(f"[model] {model}: unparseable decision (phase drained)")
+        return
+    reason = str(d.get("reason", "")).strip()
+    if d.get("tool_id"):
+        tgt = d.get("target", "")
+        port = d.get("port")
+        where = f"{tgt}:{port}" if port else tgt
+        log(f"[model] {model} chose {d['tool_id']} -> {where}"
+            + (f"  (reason: {reason})" if reason else ""))
+    else:
+        log(f"[model] {model}: done"
+            + (f"  (reason: {reason})" if reason else "  (phase drained)"))
+
+
+def _log_error(log, model: str, e: Exception) -> None:
+    if log:
+        log(f"[model] {model} ERROR: {type(e).__name__}: {e} "
+            f"-> no action this turn (the loop treats this as 'nothing to propose')")
+
+
+def _text_of(resp: Any) -> str:
+    """Concatenate the text blocks of an Anthropic response (ignores thinking/tool blocks)."""
+    parts = []
+    for block in getattr(resp, "content", None) or []:
+        if getattr(block, "type", None) == "text":
+            parts.append(getattr(block, "text", "") or "")
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", "") or "")
+    return "\n".join(parts)
+
+
+def _tooluse_json(resp: Any) -> str:
+    """If the reply carried a tool_use block (not forced — just accepted), return its input as a
+    JSON string so the normal parser can read it. Empty string when there is none."""
+    for block in getattr(resp, "content", None) or []:
+        btype = getattr(block, "type", None) if not isinstance(block, dict) else block.get("type")
+        if btype == "tool_use":
+            inp = getattr(block, "input", None) if not isinstance(block, dict) else block.get("input")
+            if inp is not None:
+                try:
+                    return json.dumps(inp)
+                except (TypeError, ValueError):
+                    return ""
+    return ""
+
+
+def _block_types(resp: Any) -> list:
+    out = []
+    for block in getattr(resp, "content", None) or []:
+        out.append(getattr(block, "type", None) if not isinstance(block, dict) else block.get("type"))
+    return out
+
+
+def _log_shape(log, model: str, resp: Any) -> None:
+    """One honest line explaining an action-less reply: the stop_reason and which content-block
+    types came back (no block text — nothing sensitive). Pinpoints the Opus-5.5 max_tokens trap."""
+    if not log:
+        return
+    stop = getattr(resp, "stop_reason", None)
+    blocks = _block_types(resp)
+    if stop == "max_tokens":
+        log(f"[model] {model}: stop_reason=max_tokens — the cap was hit (likely during thinking) "
+            f"before a text/tool_use block was produced; raise max_tokens. blocks={blocks}")
+    elif stop == "refusal":
+        log(f"[model] {model}: stop_reason=refusal — the request was declined by a safety "
+            f"classifier. blocks={blocks}")
+    else:
+        log(f"[model] {model}: no action parsed — stop_reason={stop!r}, blocks={blocks}")
+
+
+# --------------------------------------------------------------------------- OpenAI
+
+class OpenAIProvider:
+    """A ``complete`` backed by the OpenAI Chat Completions API, behind the same interface."""
+
+    def __init__(self, *, model: Optional[str] = None, api_key: Optional[str] = None,
+                 timeout: float = 30.0, max_retries: int = 2, max_tokens: int = 16000,
+                 client: Any = None,
+                 on_error: Optional[Callable[[Exception], None]] = None,
+                 logger: Optional[Callable[[str], None]] = None) -> None:
+        self.model = model or os.environ.get("CAPIS_MODEL_ID") or DEFAULT_OPENAI_MODEL
+        self.max_tokens = max_tokens
+        self._on_error = on_error
+        self._log = logger
+
+        if client is not None:
+            self._client = client
+            return
+        key = api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise ModelConfigError(
+                "OPENAI_API_KEY is not set; refusing to run. Set it in the environment "
+                "(never hardcode it). CAPIS will not silently fall back to the scripted model.")
+        try:
+            import openai
+        except ImportError as e:                     # pragma: no cover - env-dependent
+            raise ModelConfigError(
+                "the 'openai' package is not installed; `pip install openai`") from e
+        self._client = openai.OpenAI(api_key=key, timeout=timeout, max_retries=max_retries)
+
+    def complete(self, request: dict) -> Optional[str]:
+        try:
+            resp = self._client.chat.completions.create(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                messages=[{"role": "system", "content": _SYSTEM},
+                          {"role": "user", "content": _render_user(request)}],
+            )
+            text = resp.choices[0].message.content or ""
+            decision = _extract_json(text)
+            _log_decision(self._log, self.model, text, decision)
+            return decision
+        except Exception as e:                        # noqa: BLE001 — degrade to a safe no-op
+            _log_error(self._log, self.model, e)
+            if self._on_error:
+                self._on_error(e)
+            return None
+
+
+# --------------------------------------------------------------------------- factory
+
+_PROVIDERS = {"anthropic": AnthropicProvider, "openai": OpenAIProvider}
+
+
+def build_api_model(provider: str = "openai", **kwargs) -> HostedModelDecider:
+    """Build a seam-compatible decider backed by a real LLM provider.
+
+    Drops in wherever ``ScriptedModel`` sits: ``build_api_model().propose(context)`` returns a
+    ``ProposedAction`` or ``None``. Raises ``ModelConfigError`` (loud, no fallback) when the
+    provider cannot be configured — e.g. the API key env var is unset.
+    """
+    key = provider.lower().strip()
+    if key not in _PROVIDERS:
+        raise ModelConfigError(f"unknown provider {provider!r}; one of {sorted(_PROVIDERS)}")
+    backend = _PROVIDERS[key](**kwargs)
+    return HostedModelDecider(complete=backend.complete)
+
+
+# --------------------------------------------------------------------------- prompt / parse
+
+def _render_user(request: dict) -> str:
+    """Render the sanitized per-turn context as a compact JSON brief for the model. Contains
+    only what the context manager surfaced — counts, eligible tools, references, opportunities,
+    coverage — never raw secrets."""
+    brief = {
+        "phase": request.get("phase"),
+        "known_state": request.get("state", {}),
+        "eligible_tools": [
+            {k: t.get(k) for k in ("tool_id", "risk_class", "description",
+                                   "requires", "produces", "guidance") if k in t}
+            for t in request.get("eligible_tools", []) if isinstance(t, dict)
+        ],
+        "validated_opportunities": request.get("opportunities", []),
+        "reference_notes": request.get("references", []),
+        "coverage_diagnostic": request.get("coverage"),
+    }
+    return (
+        "Current engagement context (JSON below). Choose the single best next action for the "
+        "'" + str(request.get("phase")) + "' phase, or declare the phase drained.\n\n"
+        + json.dumps(brief, indent=2, default=str)
+    )
+
+
+def _extract_json(text: str) -> Optional[str]:
+    """Pull one JSON object out of the model's reply, tolerating code fences or stray prose.
+    Returns the JSON string for the decider to parse, or ``None`` if none is found (the decider
+    reads ``None`` as 'nothing to propose' — a safe stop, not a crash)."""
+    if not text:
+        return None
+    body = text.strip()
+    fenced = _FENCE.search(body)
+    if fenced:
+        body = fenced.group(1).strip()
+    if body.startswith("{") and body.endswith("}"):
+        candidate = body
+    else:
+        m = _FIRST_OBJECT.search(body)
+        if not m:
+            return None
+        candidate = m.group(0)
+    try:
+        json.loads(candidate)                        # validate; the decider parses it again
+    except json.JSONDecodeError:
+        return None
+    return candidate

@@ -10,7 +10,7 @@ authorized_by: jane.operator@example.com
 allowlist:
   - value: 10.0.0.0/24          # a whole subnet, all ports in scope
     note: internal lab network
-  - value: 10.0.1.5             # a single host...
+  - value: 10.0.0.189            # a single host...
     ports: ["22", "80", "443", "8000-8100"]   # ...scoped to specific ports only
     note: web app server — only these ports authorized
   - value: app.lab.example      # a hostname (resolution is a separate explicit step)

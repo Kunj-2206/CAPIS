@@ -36,7 +36,7 @@ from capis.state.knowledge_graph import KnowledgeGraph
 from capis.state.opportunity_queue import OpportunityQueue
 from capis.state.planner import Planner
 from capis.state.verifier import Verifier
-from capis.output.reporting import ReportingEngine
+from capis.output.reporting import ReportingEngine, render_markdown
 from capis.tools.executor import Executor
 from capis.tools.parser_service import ParserService
 from capis.tools.parsers import ParserRegistry
@@ -94,8 +94,8 @@ def build_orchestrator():
         ProposedAction(tool_id="pw_spray", target=TARGET),     # exploit -> pending approval
         None,                                                  # exploit drained -> done
     ])
-    executor = SimulatedExecutor({"tcp_scan": _NMAP_TCP, "service_scan": _NMAP_SVC},
-                                 kill_switch=ks)
+    from capis.tools.scanner_executor import ScannerExecutor
+    executor = ScannerExecutor(registry, ScopeEnforcer(cfg), kill_switch=ks)    
     parsers = ParserService(registry, ParserRegistry.default(), kg)
 
     return EngagementOrchestrator(
@@ -117,7 +117,12 @@ def main():
     trail = report.get("decision_trail", {})
     print("audit        :", trail.get("summary", {}).get("total"), "events, integrity",
           trail.get("integrity_ok"))
-    print("\nDone — no target was contacted (executor output was canned simulation data).")
+
+    # the reporting component renders the exploration report as a document
+    out_path = ROOT / "exploration_report.md"
+    out_path.write_text(render_markdown(report))
+    print(f"\nExploration report written to {out_path}")
+    print("(no target was contacted — executor output was canned simulation data)")
 
 
 if __name__ == "__main__":

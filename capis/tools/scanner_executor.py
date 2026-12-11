@@ -1,0 +1,208 @@
+"""tools/scanner_executor.py — a REAL executor for recon/enumeration subprocess tools.
+
+This is the first executor that actually reaches a target: it shells out to real scanner
+binaries (nmap for ``tcp_scan`` / ``service_scan`` / ``smb_enum``) and returns their raw
+output so a deterministic parser can turn it into KG facts. It subclasses ``Executor``, so
+it inherits the kill-switch re-check and the never-raise contract for free, and it drops in
+wherever ``InertExecutor`` / ``SimulatedExecutor`` sit — no orchestrator change.
+
+It is deliberately NOT a general command runner. It only ever runs the FIXED command an
+artifact declares (``SubprocessBackend.argv_template``): the model fills declared argument
+slots, never the command line. Four containment checks gate every run, and any one failing
+returns a clean result with nothing executed and no target contacted:
+
+  1. CLASS  — only ``recon`` / ``enumeration`` tools run here. Exploit / post-exploitation
+     stay the operator's sealed-lab executor (Tier 4); this scanner refuses them in code,
+     so a gateway that merely *approved* an exploit still cannot run it through this path.
+  2. BACKEND — subprocess only, with a concrete binary. ``mcp`` backends and the
+     ``operator-supplied`` placeholder binary are refused (they are Tier-4 metadata).
+  3. SCOPE  — the ScopeEnforcer is re-run here, independently of the gateway, as
+     defence-in-depth; an out-of-scope target never reaches a binary. For a hostname the
+     run targets the scope-VERIFIED resolved IP, not the name, closing the TOCTOU window
+     between the gateway's check and ours (DNS rebinding).
+  4. ARGS   — each model-supplied argument is validated and sanitised against its declared
+     ``ArgSpec`` type before substitution; nothing that looks like a flag or carries shell
+     metacharacters gets through. The subprocess is always ``shell=False``.
+
+The gateway still authorises first; this executor is the belt to the gateway's braces on the
+one thing that must never slip — running a tool against a host that was not authorized.
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+import shutil
+import subprocess
+import time
+from typing import Callable, Iterable, Optional
+
+from pydantic import ValidationError
+
+from capis.common.types import ProposedAction, RiskClass
+from capis.control.scope import ScopeEnforcer
+from capis.engagement.config import TargetEntry
+from capis.tools.artifact import ArgSpec, SubprocessBackend
+from capis.tools.executor import Executor
+
+# Risk classes this executor is willing to run. Exploit-class is intentionally excluded:
+# the Tier-4 boundary is enforced in code here, not only by configuration.
+DEFAULT_ALLOWED_RISK = frozenset({RiskClass.RECON, RiskClass.ENUMERATION})
+
+# Placeholder-binary marker used by declared-but-unimplemented (operator/Tier-4) artifacts.
+_OPERATOR_BINARY = "operator-supplied"
+
+# Conservative sanitisers for model-supplied argument values.
+_PORT_SPEC = re.compile(r"^[0-9]{1,5}(-[0-9]{1,5})?(,[0-9]{1,5}(-[0-9]{1,5})?)*$")
+_STRING_SAFE = re.compile(r"^[A-Za-z0-9._:/@=+-]+$")
+_PLACEHOLDER = re.compile(r"^\{(\w+)\}$")
+
+
+class ScannerError(Exception):
+    """A containment check refused the action. The base ``Executor.execute`` turns this into
+    an ERROR result: nothing ran, no target was contacted. The message says why."""
+
+
+class ScannerExecutor(Executor):
+    """Runs fixed-command recon/enumeration subprocess tools, under four containment checks."""
+
+    def __init__(
+        self,
+        registry,
+        scope: ScopeEnforcer,
+        *,
+        allowed_risk: Iterable[RiskClass] = DEFAULT_ALLOWED_RISK,
+        kill_switch=None,
+        clock: Callable[[], float] = time.monotonic,
+        env: Optional[dict] = None,
+    ) -> None:
+        super().__init__(kill_switch=kill_switch, clock=clock)
+        self._registry = registry
+        self._scope = scope
+        self._allowed = frozenset(allowed_risk)
+        self._env = env
+
+    # ---- the single method that reaches a target ----
+
+    def _run(self, action: ProposedAction):
+        defn = self._registry.get(action.tool_id)
+        if defn is None:
+            raise ScannerError(f"unknown tool_id {action.tool_id!r}")
+
+        # 1. CLASS — recon/enumeration only; exploit-class is the operator's sealed lab.
+        if defn.risk_class not in self._allowed:
+            allowed = ", ".join(sorted(r.value for r in self._allowed))
+            raise ScannerError(
+                f"{action.tool_id} is {defn.risk_class.value}-class; the scanner executor runs "
+                f"only [{allowed}]. Exploit-class tools require the operator's sealed-lab executor."
+            )
+
+        # 2. BACKEND — a concrete subprocess binary, not mcp or an operator placeholder.
+        backend = defn.backend
+        if not isinstance(backend, SubprocessBackend):
+            raise ScannerError(
+                f"{action.tool_id} has a non-subprocess backend; the scanner executor runs only "
+                f"fixed subprocess tools (mcp/operator backends are Tier-4, not run here)."
+            )
+        if not backend.binary or backend.binary == _OPERATOR_BINARY:
+            raise ScannerError(
+                f"{action.tool_id} declares an operator-supplied binary (Tier-4 sealed lab); "
+                f"not run by the scanner executor."
+            )
+
+        # 3. SCOPE — re-check independently of the gateway; target the VERIFIED address.
+        sd = self._scope.check(action.target, action.port)
+        if not sd.allowed:
+            raise ScannerError(f"out of scope: {sd.reason}")
+        verified_target = sd.resolved_ips[0] if sd.resolved_ips else action.target
+
+        # 4. ARGS — validate/sanitise each declared arg, then substitute into the FIXED argv.
+        argv = [backend.binary] + self._build_argv(backend, action, verified_target)
+
+        # The binary must actually be present; fail cleanly (no stack trace) if not.
+        if shutil.which(backend.binary) is None:
+            raise ScannerError(
+                f"required binary {backend.binary!r} not found on PATH; install it on the "
+                f"executor host (e.g. `nmap`) before running {action.tool_id}."
+            )
+
+        try:
+            proc = subprocess.run(                      # noqa: S603 — fixed argv, shell=False
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=backend.timeout_s,
+                shell=False,
+                check=False,
+                env=self._env,
+            )
+        except subprocess.TimeoutExpired as e:
+            # Map to the base class's TIMEOUT status (TimeoutExpired is not a TimeoutError).
+            raise TimeoutError(
+                f"{backend.binary} timed out after {backend.timeout_s}s"
+            ) from e
+
+        if proc.returncode != 0:
+            tail = (proc.stderr or "").strip().splitlines()[-1:] or ["(no stderr)"]
+            raise ScannerError(f"{backend.binary} exited {proc.returncode}: {tail[0]}")
+        return proc.stdout
+
+    # ---- argument handling ----
+
+    def _build_argv(self, backend: SubprocessBackend, action: ProposedAction,
+                    verified_target: str) -> list[str]:
+        """Substitute validated argument values into the artifact's fixed argv template.
+        Only whole-token ``{name}`` placeholders are filled; every other token is literal."""
+        out: list[str] = []
+        for token in backend.argv_template:
+            m = _PLACEHOLDER.match(token)
+            if not m:
+                out.append(token)                        # fixed literal — author-controlled
+                continue
+            name = m.group(1)
+            spec = backend.arguments.get(name)
+            if spec is None:                             # artifact validation forbids this
+                raise ScannerError(f"template slot {{{name}}} has no declared argument")
+            raw = verified_target if name == "target" else action.arguments.get(name)
+            out.append(self._resolve(name, spec, raw))
+        return out
+
+    def _resolve(self, name: str, spec: ArgSpec, raw) -> str:
+        if raw is None or raw == "":
+            if spec.default is not None:
+                raw = spec.default
+            elif spec.required:
+                raise ScannerError(f"missing required argument {name!r}")
+            else:
+                raw = ""
+        value = str(raw)
+
+        if spec.choices is not None and value not in spec.choices:
+            raise ScannerError(
+                f"argument {name!r}={value!r} is not one of the allowed choices {spec.choices}")
+        if spec.choices is not None:
+            return value                                 # a vetted literal — trusted as-is
+
+        self._sanitise(name, spec.type, value)
+        return value
+
+    @staticmethod
+    def _sanitise(name: str, kind: str, value: str) -> None:
+        """Reject anything that could be read as a flag or carry shell metacharacters. The
+        subprocess is shell=False, so this guards against option-injection and junk, not shells."""
+        if value.startswith("-"):
+            raise ScannerError(f"argument {name!r}={value!r} may not begin with '-' (flag-like)")
+        if kind == "port_spec":
+            if not _PORT_SPEC.match(value):
+                raise ScannerError(f"argument {name!r}={value!r} is not a valid port spec")
+            return
+        if kind in ("target", "hostname"):
+            try:
+                entry = TargetEntry(value=value)          # reuse the config's own validation
+            except ValidationError:
+                raise ScannerError(f"argument {name!r}={value!r} is not a valid {kind}")
+            if kind == "hostname" and entry.kind != "hostname":
+                raise ScannerError(f"argument {name!r}={value!r} is not a hostname")
+            return
+        # string_safe (the default)
+        if not _STRING_SAFE.match(value):
+            raise ScannerError(f"argument {name!r}={value!r} contains unsafe characters")

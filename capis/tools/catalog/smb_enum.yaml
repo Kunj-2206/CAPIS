@@ -1,0 +1,32 @@
+tool_id: smb_enum
+risk_class: enumeration
+description: >
+  SMB enumeration against a discovered SMB/microsoft-ds service, via nmap's SAFE SMB
+  discovery scripts. Reports OS/computer/domain, supported SMB dialects, and signing
+  policy. This is a real subprocess tool (nmap), not an exploit: the script set is
+  fixed to the non-intrusive, non-destructive discovery scripts and cannot be widened
+  by the model. Intrusive/auth/brute SMB scripts are deliberately excluded.
+requires: ["service"]
+produces: ["host", "service", "finding"]
+backend:
+  kind: subprocess
+  binary: nmap
+  # FIXED command. The model fills only {target}; the script set, the port (445) and the
+  # safe flags are baked in by the artifact author and are NOT model-controllable.
+  argv_template:
+    - "--script"
+    - "smb-os-discovery,smb-protocols,smb-security-mode,smb2-security-mode,smb2-capabilities"
+    - "-p"
+    - "445"
+    - "-Pn"
+    - "-oX"
+    - "-"
+    - "{target}"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: nmap_xml
+  timeout_s: 300
+guidance: |
+  Use after a host is known to expose SMB (port 445 / microsoft-ds). Safe discovery only:
+  OS, SMB dialects, and signing posture (unsigned SMB is a relay-risk finding). Does not
+  authenticate, brute-force, or write to the target. Target the host; port is fixed to 445.
