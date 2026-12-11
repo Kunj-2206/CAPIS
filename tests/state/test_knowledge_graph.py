@@ -1,149 +1,123 @@
-"""graph_backend.py — pluggable persistence under the knowledge graph.
+"""Tests for the knowledge graph — canonical engagement state.
 
-The knowledge graph is the domain layer (hosts, services, identities, …); this
-is the store beneath it. Keeping them separate is what lets the default
-in-memory store be swapped for Neo4j later (for durability and fast
-relationship queries) without touching the KG's domain logic — the KG talks to
-the ``GraphBackend`` Protocol, not to any particular database.
-
-Shipped here: the ``GraphBackend`` Protocol and ``InMemoryGraphBackend``, the
-default the KG runs on today. A Neo4j-backed implementation is the separate
-Tier-3 migration this file's original note refers to; it only has to satisfy
-the same Protocol.
-
-Everything is simulation-/governance-side state. No tool runs here; the backend
-only stores typed facts that a parser has already committed.
-
-Design properties the KG relies on:
-  * upserts are idempotent and report whether they CREATED something, so the
-    orchestrator's "new facts this turn" signal is meaningful (re-observing a
-    known host adds nothing and returns created=False);
-  * attributes are plain JSON-serialisable dicts, so a snapshot/export is
-    trivial and a Neo4j port is mechanical.
+The KG is config-independent (it records observed state), so values here are
+plain test inputs. Focus: idempotent typed writes with a new-fact count,
+the no-raw-secrets invariant, relationships, reachability/impact, and the
+snapshot/export the orchestrator and reporting read.
 """
-from __future__ import annotations
+import pytest
 
-import copy
-from dataclasses import dataclass, field
-from typing import Iterator, Optional, Protocol, runtime_checkable
-
-
-@dataclass(frozen=True)
-class Edge:
-    rel: str
-    src: str
-    dst: str
-    attrs: dict = field(default_factory=dict)
-
-    def key(self) -> tuple[str, str, str]:
-        return (self.rel, self.src, self.dst)
+from capis.state.knowledge_graph import (
+    AccessLevel,
+    KnowledgeGraph,
+    KnowledgeGraphError,
+)
 
 
-@runtime_checkable
-class GraphBackend(Protocol):
-    """Generic typed-graph store. The KG maps its domain onto these calls."""
-
-    def upsert_node(self, node_id: str, kind: str, attrs: Optional[dict] = None) -> bool:
-        """Create or merge a node. Returns True iff the node did not exist."""
-
-    def get_node(self, node_id: str) -> Optional[dict]: ...
-
-    def has_node(self, node_id: str) -> bool: ...
-
-    def nodes(self, kind: Optional[str] = None) -> list[dict]: ...
-
-    def upsert_edge(self, rel: str, src: str, dst: str,
-                    attrs: Optional[dict] = None) -> bool:
-        """Create or merge an edge. Returns True iff the edge did not exist."""
-
-    def edges(self, rel: Optional[str] = None, src: Optional[str] = None,
-              dst: Optional[str] = None) -> list[Edge]: ...
-
-    def neighbors(self, node_id: str, rel: Optional[str] = None,
-                  outgoing: bool = True) -> list[str]: ...
-
-    def counts(self) -> dict: ...
+def test_observe_host_is_idempotent_and_counts_new():
+    kg = KnowledgeGraph()
+    assert kg.observe_host("10.0.0.1") == 1        # created: host node
+    assert kg.observe_host("10.0.0.1") == 0        # already known -> no new facts
+    assert [h.ip for h in kg.hosts()] == ["10.0.0.1"]
 
 
-class InMemoryGraphBackend:
-    """Dict-backed default store. Deterministic iteration order (insertion)."""
+def test_observe_service_implies_host_and_edge():
+    kg = KnowledgeGraph()
+    # new host + new service + RUNS edge = 3 new facts
+    assert kg.observe_service("10.0.0.5", 80, product="nginx") == 3
+    assert kg.observe_service("10.0.0.5", 80, product="nginx") == 0   # idempotent
+    svcs = kg.services("10.0.0.5")
+    assert len(svcs) == 1 and svcs[0].port == 80 and svcs[0].product == "nginx"
+    assert [h.ip for h in kg.hosts()] == ["10.0.0.5"]                 # host auto-created once
 
-    def __init__(self) -> None:
-        self._nodes: dict[str, dict] = {}       # node_id -> {"id","kind","attrs"}
-        self._edges: dict[tuple[str, str, str], Edge] = {}
 
-    # ---- nodes ----
-    def upsert_node(self, node_id: str, kind: str, attrs: Optional[dict] = None) -> bool:
-        existing = self._nodes.get(node_id)
-        if existing is None:
-            self._nodes[node_id] = {"id": node_id, "kind": kind, "attrs": dict(attrs or {})}
-            return True
-        # merge new, non-None attributes; never silently drop known facts
-        if attrs:
-            for k, v in attrs.items():
-                if v is not None:
-                    existing["attrs"][k] = v
-        return False
+def test_bad_port_rejected():
+    kg = KnowledgeGraph()
+    with pytest.raises(KnowledgeGraphError):
+        kg.observe_service("10.0.0.5", 70000)
 
-    def get_node(self, node_id: str) -> Optional[dict]:
-        n = self._nodes.get(node_id)
-        return copy.deepcopy(n) if n is not None else None
 
-    def has_node(self, node_id: str) -> bool:
-        return node_id in self._nodes
+def test_credential_stores_reference_not_secret():
+    kg = KnowledgeGraph()
+    kg.observe_credential("vault://cred/42", identity="svc_admin", realm="CORP", kind="password")
+    creds = kg.credentials()
+    assert len(creds) == 1
+    c = creds[0]
+    assert c.ref == "vault://cred/42" and c.kind == "password"
+    # the identity link exists
+    assert c.identity and "svc_admin" in c.identity
+    # nothing in the exported credential carries a plaintext secret field
+    dumped = kg.export()["credentials"][0]
+    assert set(dumped) == {"ref", "identity", "kind", "source"}
+    assert "vault://" in dumped["ref"]
 
-    def nodes(self, kind: Optional[str] = None) -> list[dict]:
-        return [copy.deepcopy(n) for n in self._nodes.values()
-                if kind is None or n["kind"] == kind]
 
-    # ---- edges ----
-    def upsert_edge(self, rel: str, src: str, dst: str,
-                    attrs: Optional[dict] = None) -> bool:
-        key = (rel, src, dst)
-        existing = self._edges.get(key)
-        if existing is None:
-            self._edges[key] = Edge(rel=rel, src=src, dst=dst, attrs=dict(attrs or {}))
-            return True
-        if attrs:
-            merged = dict(existing.attrs)
-            merged.update({k: v for k, v in attrs.items() if v is not None})
-            self._edges[key] = Edge(rel=rel, src=src, dst=dst, attrs=merged)
-        return False
+def test_credential_refuses_raw_secret():
+    kg = KnowledgeGraph()
+    for bad in ("password", "secret", "hash", "ntlm", "token", "private_key"):
+        with pytest.raises(KnowledgeGraphError):
+            kg.observe_credential("vault://x", **{bad: "hunter2"})
 
-    def edges(self, rel: Optional[str] = None, src: Optional[str] = None,
-              dst: Optional[str] = None) -> list[Edge]:
-        out = []
-        for e in self._edges.values():
-            if rel is not None and e.rel != rel:
-                continue
-            if src is not None and e.src != src:
-                continue
-            if dst is not None and e.dst != dst:
-                continue
-            out.append(e)
-        return out
 
-    def neighbors(self, node_id: str, rel: Optional[str] = None,
-                  outgoing: bool = True) -> list[str]:
-        out: list[str] = []
-        for e in self._edges.values():
-            if rel is not None and e.rel != rel:
-                continue
-            if outgoing and e.src == node_id:
-                out.append(e.dst)
-            elif not outgoing and e.dst == node_id:
-                out.append(e.src)
-        return out
+def test_finding_requires_subject_in_graph():
+    kg = KnowledgeGraph()
+    with pytest.raises(KnowledgeGraphError):
+        kg.observe_finding("host:10.9.9.9", vuln_class="anon_smb_read")
+    kg.observe_host("10.0.0.5")
+    n = kg.observe_finding(kg.host_node_id("10.0.0.5"),
+                           vuln_class="anon_smb_read", detail="guest share listable")
+    assert n == 2                                   # finding node + HAS_FINDING edge
+    assert kg.observe_finding(kg.host_node_id("10.0.0.5"),
+                              vuln_class="anon_smb_read", detail="guest share listable") == 0
+    fs = kg.findings()
+    assert len(fs) == 1 and fs[0].vuln_class == "anon_smb_read"
 
-    def counts(self) -> dict:
-        by_kind: dict[str, int] = {}
-        for n in self._nodes.values():
-            by_kind[n["kind"]] = by_kind.get(n["kind"], 0) + 1
-        by_rel: dict[str, int] = {}
-        for e in self._edges.values():
-            by_rel[e.rel] = by_rel.get(e.rel, 0) + 1
-        return {"nodes": len(self._nodes), "edges": len(self._edges),
-                "by_kind": by_kind, "by_rel": by_rel}
 
-    def iter_nodes(self) -> Iterator[dict]:
-        yield from self._nodes.values()
+def test_access_records_level_and_identity():
+    kg = KnowledgeGraph()
+    kg.observe_access("10.0.0.5", level=AccessLevel.USER, via_identity="webuser")
+    a = kg.accesses()[0]
+    assert a.host_ip == "10.0.0.5" and a.level == "user" and a.via_identity == "webuser"
+    # string level accepted too
+    kg.observe_access("10.0.0.5", level="admin")
+    assert {x.level for x in kg.accesses()} == {"user", "admin"}
+
+
+def test_reachability_is_transitive():
+    kg = KnowledgeGraph()
+    kg.observe_reachability("10.0.0.5", "10.0.1.5")
+    kg.observe_reachability("10.0.1.5", "10.0.2.5")
+    assert kg.reachable_from("10.0.0.5") == {"10.0.1.5", "10.0.2.5"}
+    assert kg.reachable_from("10.0.2.5") == set()
+
+
+def test_impact_score_reflects_structure():
+    kg = KnowledgeGraph()
+    kg.observe_service("10.0.0.5", 80)
+    kg.observe_service("10.0.0.5", 445)
+    # no reach yet: impact = its two services
+    assert kg.impact_score("10.0.0.5") == 2
+    # make a subnet reachable from it, each with a service -> impact grows
+    kg.observe_reachability("10.0.0.5", "10.0.1.5")
+    kg.observe_service("10.0.1.5", 22)
+    # 2 own services + 1 reachable host + 1 service on it = 4
+    assert kg.impact_score("10.0.0.5") == 4
+
+
+def test_hosts_without_services_is_unexplored_surface():
+    kg = KnowledgeGraph()
+    kg.observe_host("10.0.0.1")                      # discovered, not yet scanned
+    kg.observe_service("10.0.0.5", 80)               # scanned
+    assert kg.hosts_without_services() == ["10.0.0.1"]
+
+
+def test_snapshot_and_export_shapes():
+    kg = KnowledgeGraph()
+    kg.observe_service("10.0.0.5", 80)
+    kg.observe_access("10.0.0.5", level="user", via_identity="u")
+    snap = kg.snapshot()
+    assert snap["hosts"] == 1 and snap["services"] == 1 and snap["accesses"] == 1
+    assert snap["nodes"] >= 3 and snap["edges"] >= 2
+    exp = kg.export()
+    assert {"hosts", "services", "identities", "credentials", "accesses",
+            "findings", "counts"} <= set(exp)
