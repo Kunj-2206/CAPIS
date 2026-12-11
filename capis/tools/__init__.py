@@ -13,13 +13,14 @@ from .parsers import ParserRegistry
 from .cache import ToolCache
 from .rate_limiter import RateLimiter
 from .executor import Executor, InertExecutor
+from .parser_service import ParserService
 
 __all__ = [
     "ToolDefinition", "ArgSpec", "Backend", "SubprocessBackend", "McpBackend",
     "McpToolImporter", "ImportedTool",
     "McpToolServer", "ToolCatalog", "InMemoryCatalog",
     "ToolRegistry",
-    "ParserRegistry",
+    "ParserRegistry", "ParserService",
     "ToolCache", "RateLimiter",
     "Executor", "InertExecutor",
 ]

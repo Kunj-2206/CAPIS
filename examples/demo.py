@@ -24,6 +24,13 @@ from capis.tools.registry import ToolRegistry
 from capis.tools.mcp_server import McpToolServer
 from capis.tools.mcp_import import McpToolImporter
 from capis.reasoning.reference_store import ReferenceStore
+from capis.reasoning.context_manager import ContextManager
+from capis.reasoning.hosted_model import HostedModelDecider
+from capis.state.planner import Planner
+from capis.state.verifier import Verifier
+from capis.state.opportunity_queue import OpportunityQueue
+from capis.state.coverage import Coverage
+from capis.tools.executor import InertExecutor
 from capis.output.observability import Observability
 from capis.output.reporting import ReportingEngine
 from capis.engagement.seams import ReportContext
@@ -102,11 +109,32 @@ rs.add("SMB signing not required enables relay", tags=("smb",), ref_id="r1")
 rs.add("Password spraying tries one password across accounts", tags=("creds",), ref_id="r2")
 print("  query 'smb relay' ->", [h.reference.ref_id for h in rs.retrieve("smb relay")])
 
-rule("7. Report + audit integrity + observability")
+rule("7. Reasoning pipeline — planner -> verifier -> queue -> context -> model proposes")
+planner = Planner(kg, registry)
+chains = planner.plan()
+print(f"  planner: {len(chains)} chain(s); top = {chains[0].steps} score={chains[0].score}")
+queue = OpportunityQueue()
+added = queue.add_many(Verifier(kg, registry).verify(chains))
+print(f"  verifier + queue: {added} grounded opportunity(ies) queued")
+coverage = Coverage(kg)
+asm = ContextManager(registry, kg, rs, queue, coverage=coverage).assemble("exploit")
+print(f"  context(exploit): {len(asm.eligible_tools)} eligible tools, {len(asm.references)} ref(s), "
+      f"{len(asm.opportunities)} opportunity(ies), coverage={asm.coverage['fraction']}")
+decider = HostedModelDecider(complete=lambda req: {"tool_id": "pw_spray", "target": IN_SCOPE})
+proposed = decider.propose(asm)
+decision = gw.authorize(proposed)
+print(f"  model proposes {proposed.tool_id} -> gateway says {decision.outcome.value} "
+      f"(exploit needs approval; not run)")
+# the executor skeleton is inert by default — even an authorized call contacts nothing:
+authorized = gw.authorize(ProposedAction(tool_id="tcp_scan", target=IN_SCOPE))
+print(f"  inert executor on an authorized recon call -> "
+      f"{InertExecutor().execute(authorized.action).status.value} (no target contacted)")
+
+rule("8. Report + audit integrity + observability")
 ctx = ReportContext(engagement_id=cfg.engagement_id, outcome="done", outcome_detail="demo",
-                    phase={"current": "recon"}, budget=gw.stats(), opportunities={},
-                    coverage_diagnostic=0.5, kg=kg.snapshot(), kill_switch={"tripped": False},
-                    turns=1, lifecycle=[])
+                    phase={"current": "recon"}, budget=gw.stats(), opportunities=queue.counts(),
+                    coverage_diagnostic=coverage.fraction(), kg=kg.snapshot(),
+                    kill_switch={"tripped": False}, turns=1, lifecycle=[])
 report = ReportingEngine(knowledge_graph=kg, audit_log=audit).generate(ctx)
 print("  findings:", report["findings"])
 print("  audit events:", audit.count(), "| integrity ok:", audit.verify_integrity())

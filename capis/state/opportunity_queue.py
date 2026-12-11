@@ -68,3 +68,8 @@ class OpportunityQueue:
 
     def __len__(self) -> int:
         return len(self._items)
+
+    def __bool__(self) -> bool:
+        # A wired queue is always truthy, even when empty: the orchestrator checks
+        # ``if self.opportunity_queue`` to mean "is this seam present", not "is it non-empty".
+        return True
