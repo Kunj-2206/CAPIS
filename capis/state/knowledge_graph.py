@@ -244,6 +244,22 @@ class KnowledgeGraph:
                                          _host_id(from_ip), _host_id(to_ip)))
         return delta
 
+    def observe_authentication(self, identity_name: str, target_id: str, *,
+                               realm: Optional[str] = None) -> int:
+        """Record that an identity can authenticate to a target node — a host or
+        service node id (use ``host_node_id(ip)`` or ``service_node_id(...)``).
+
+        Creates the identity (if new) and an AUTHENTICATES_TO edge
+        identity -> target. This is the writer that makes the "identities that
+        authenticate to it" term in ``impact_score`` meaningful.
+        """
+        if not self._g.has_node(target_id):
+            raise KnowledgeGraphError(f"authentication target not in graph: {target_id!r}")
+        delta = self.observe_identity(identity_name, realm=realm)
+        delta += int(self._g.upsert_edge(Rel.AUTHENTICATES_TO.value,
+                                         _identity_id(identity_name, realm), target_id))
+        return delta
+
     # id helpers parsers use to reference nodes (e.g. for findings)
     @staticmethod
     def host_node_id(ip: str) -> str:
@@ -328,7 +344,10 @@ class KnowledgeGraph:
         score += len(reachable)
         for r in reachable:
             score += len(self.services(r))
+        # identities that authenticate to the host OR to any service on it
         score += len(self._g.neighbors(_host_id(ip), Rel.AUTHENTICATES_TO.value, outgoing=False))
+        for s in self.services(ip):
+            score += len(self._g.neighbors(s.id, Rel.AUTHENTICATES_TO.value, outgoing=False))
         return score
 
     # ---- coverage helpers (coverage validator reads these) ----

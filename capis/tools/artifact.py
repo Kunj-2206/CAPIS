@@ -1,0 +1,143 @@
+"""tools/artifact.py — the Tool Artifact schema: a tool's governed, declarative manifest.
+
+A tool artifact is how a capability enters CAPIS. It is pure metadata — authored as YAML
+and validated on load (the same discipline as the engagement config) — that every other
+component reasons over:
+
+  * policy gateway   — ``risk_class`` is what the gateway's ``classify_risk`` seam returns.
+  * planner          — ``requires`` / ``produces`` (fact kinds) drive the attack-chain search.
+  * context manager  — eligible tools by risk class + ``guidance`` shown to the model.
+  * executor / MCP   — the ``backend`` says HOW an already-authorized call reaches the target.
+
+An artifact names a capability; it is never, itself, an implementation. An exploit-class
+tool's real backend is operator-supplied and runs in a sealed lab (Tier 4). Shipping an
+artifact is shipping metadata.
+
+Two backends, one governed shape:
+  * ``subprocess`` — a FIXED command (binary + argv template). The model fills declared
+    argument slots; it never composes the command line.
+  * ``mcp`` — invoke a named tool on an external MCP server (e.g. an operator's Burp Suite
+    bridge). The artifact holds only the server *name* and the tool *name*; the endpoint,
+    the auth, and the actual driver live in operator config and the sealed lab, not here.
+
+Either way the policy gateway authorizes the action BEFORE the backend runs; the backend
+only decides how an authorized action reaches the target.
+
+This module is the single source of truth for the artifact schema. The tool registry
+(the catalog/loader) is layered on top of it and imports these types rather than
+re-declaring them.
+"""
+from __future__ import annotations
+
+import re
+from typing import Annotated, Literal, Optional, Union
+
+import yaml
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from capis.common.types import RiskClass
+from capis.state.knowledge_graph import NodeKind
+
+# the fact-kind vocabulary requires/produces may reference — mirrors the KG's NodeKind,
+# the single source of truth for what facts can exist in the graph.
+_FACT_KINDS = {k.value for k in NodeKind}
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+# the only argument types the executor knows how to validate/sanitise
+_ARG_TYPES = {"target", "port_spec", "hostname", "string_safe"}
+
+
+class ArgSpec(BaseModel):
+    """Schema for one tool argument. The executor validates run-time values against this;
+    the artifact only stores the shape."""
+    model_config = {"frozen": True, "extra": "forbid"}
+
+    type: str = "string_safe"            # target | port_spec | hostname | string_safe
+    required: bool = False
+    default: Optional[str] = None
+    choices: Optional[list[str]] = None
+
+    @field_validator("type")
+    @classmethod
+    def _known_type(cls, v: str) -> str:
+        if v not in _ARG_TYPES:
+            raise ValueError(f"unknown arg type {v!r}; one of {sorted(_ARG_TYPES)}")
+        return v
+
+
+class SubprocessBackend(BaseModel):
+    """A FIXED subprocess invocation (shell=False, fixed argv). The model fills declared
+    argument slots only; it never composes the command."""
+    model_config = {"frozen": True, "extra": "forbid"}
+
+    kind: Literal["subprocess"] = "subprocess"
+    binary: str = Field(..., min_length=1)
+    argv_template: list[str] = Field(default_factory=list)
+    arguments: dict[str, ArgSpec] = Field(default_factory=dict)
+    output_parser: str = "raw"
+    timeout_s: int = Field(default=300, ge=1)
+
+    @model_validator(mode="after")
+    def _placeholders_are_declared(self) -> "SubprocessBackend":
+        for token in self.argv_template:
+            m = _PLACEHOLDER.fullmatch(token)
+            if m and m.group(1) not in self.arguments:
+                raise ValueError(
+                    f"argv_template placeholder '{{{m.group(1)}}}' has no matching argument")
+        return self
+
+
+class McpBackend(BaseModel):
+    """Invoke a named tool on an external MCP server. Connection details (endpoint, auth)
+    are operator configuration, NOT part of the artifact — so an artifact carries no
+    secrets and names only what to call, never how to reach it."""
+    model_config = {"frozen": True, "extra": "forbid"}
+
+    kind: Literal["mcp"] = "mcp"
+    server: str = Field(..., min_length=1)       # operator-configured MCP server name
+    tool: str = Field(..., min_length=1)         # the tool name on that server
+    arguments: dict[str, ArgSpec] = Field(default_factory=dict)
+    arg_map: dict[str, str] = Field(default_factory=dict)   # artifact arg -> MCP property
+    output_parser: str = "raw"
+    timeout_s: int = Field(default=300, ge=1)
+
+    @model_validator(mode="after")
+    def _arg_map_targets_declared_args(self) -> "McpBackend":
+        for art_arg in self.arg_map:
+            if art_arg not in self.arguments:
+                raise ValueError(f"arg_map references undeclared argument {art_arg!r}")
+        return self
+
+
+# discriminated on ``kind`` so YAML/JSON with kind: subprocess|mcp validates to the right type
+Backend = Annotated[Union[SubprocessBackend, McpBackend], Field(discriminator="kind")]
+
+
+class ToolDefinition(BaseModel):
+    """One tool: reasoning metadata (risk, pre/post), a backend, and model guidance."""
+    model_config = {"frozen": True, "extra": "forbid"}
+
+    tool_id: str = Field(..., min_length=1)
+    risk_class: RiskClass
+    description: str = ""
+    requires: list[str] = Field(default_factory=list)    # precondition fact kinds
+    produces: list[str] = Field(default_factory=list)    # postcondition fact kinds
+    backend: Backend
+    guidance: str = ""                                    # SKILL text shown to the model
+
+    @field_validator("requires", "produces")
+    @classmethod
+    def _validate_fact_kinds(cls, v: list[str]) -> list[str]:
+        for tok in v:
+            base = tok.split(":", 1)[0]                   # allow leveled forms e.g. access:admin
+            if base not in _FACT_KINDS:
+                raise ValueError(
+                    f"unknown fact kind {tok!r}; base must be one of {sorted(_FACT_KINDS)}")
+        return v
+
+    @classmethod
+    def from_yaml(cls, text: str) -> "ToolDefinition":
+        """Parse + validate one artifact from YAML text."""
+        raw = yaml.safe_load(text)
+        if not isinstance(raw, dict):
+            raise ValueError("a tool artifact must be a YAML mapping")
+        return cls.model_validate(raw)

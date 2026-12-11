@@ -1,0 +1,20 @@
+tool_id: pw_spray
+risk_class: exploit
+description: >
+  Behavioural authentication-weakness check against discovered identities.
+  DECLARED capability only — the real invocation is operator-supplied and runs in a
+  sealed lab (Tier 4). This artifact exists so the planner can reason over the chain;
+  it is not a working exploit.
+requires: ["identity"]
+produces: ["credential", "access"]
+backend:
+  kind: subprocess
+  binary: operator-supplied         # placeholder: the reviewed exploit tool goes here
+  argv_template: []
+  arguments:
+    target: {type: target, required: true}
+  output_parser: raw
+  timeout_s: 120
+guidance: |
+  Exploit-class: requires an Identity; on success yields a Credential reference and
+  Access. Gated by the policy gateway (approval required).

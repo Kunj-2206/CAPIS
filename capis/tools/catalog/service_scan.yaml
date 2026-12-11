@@ -1,0 +1,16 @@
+tool_id: service_scan
+risk_class: enumeration
+description: Service/version detection on known-open ports.
+requires: ["service"]              # needs an existing service to enumerate
+produces: ["service", "finding"]   # enriches services; may record a behavioural finding
+backend:
+  kind: subprocess
+  binary: nmap
+  argv_template: ["-sV", "-Pn", "-p", "{ports}", "-oX", "-", "{target}"]
+  arguments:
+    target: {type: target, required: true}
+    ports: {type: port_spec, required: true}
+  output_parser: nmap_xml
+  timeout_s: 600
+guidance: |
+  Use after tcp_scan has found open ports. ports: the specific open ports, not a range.

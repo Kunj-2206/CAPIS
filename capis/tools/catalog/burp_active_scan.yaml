@@ -1,0 +1,25 @@
+tool_id: burp_active_scan
+risk_class: exploit
+description: >
+  Burp Suite active scan against an authorized host. DECLARED metadata only — the real
+  Burp driver is operator-supplied and runs in a sealed lab (Tier 4). This artifact exists
+  so the planner can reason over it and the gateway can govern it; it is not a working
+  exploit. The mcp backend names an operator-configured server, never an endpoint or
+  credentials.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: mcp
+  server: burp                      # operator-configured MCP server name (endpoint/auth = operator config)
+  tool: active_scan
+  arguments:
+    target: {type: target, required: true}
+    scan_config: {type: string_safe, default: "lightweight", choices: ["lightweight", "deep"]}
+  arg_map:
+    target: target
+    scan_config: scan_config
+  output_parser: raw
+  timeout_s: 1800
+guidance: |
+  Exploit-class: requires a discovered service. Gated by the policy gateway (approval
+  required). CAPIS holds no endpoint or credentials for the Burp server — only its name.

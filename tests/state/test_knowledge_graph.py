@@ -121,3 +121,23 @@ def test_snapshot_and_export_shapes():
     exp = kg.export()
     assert {"hosts", "services", "identities", "credentials", "accesses",
             "findings", "counts"} <= set(exp)
+
+
+def test_observe_authentication_links_identity_and_feeds_impact():
+    kg = KnowledgeGraph()
+    kg.observe_service("10.0.0.5", 445)                 # host + 1 service
+    base = kg.impact_score("10.0.0.5")                  # no auth yet
+    # identity authenticates to the host -> impact grows by 1
+    created = kg.observe_authentication("svc_admin", kg.host_node_id("10.0.0.5"))
+    assert created >= 1                                 # new identity + edge
+    assert kg.observe_authentication("svc_admin", kg.host_node_id("10.0.0.5")) == 0  # idempotent
+    assert kg.impact_score("10.0.0.5") == base + 1
+    # identity authenticating to a SERVICE on the host also counts
+    kg.observe_authentication("webuser", kg.service_node_id("10.0.0.5", 445))
+    assert kg.impact_score("10.0.0.5") == base + 2
+
+
+def test_observe_authentication_requires_target_in_graph():
+    kg = KnowledgeGraph()
+    with pytest.raises(KnowledgeGraphError):
+        kg.observe_authentication("ghost", kg.host_node_id("10.9.9.9"))   # host not observed

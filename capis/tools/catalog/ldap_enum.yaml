@@ -1,0 +1,16 @@
+tool_id: ldap_enum
+risk_class: enumeration
+description: Enumerate directory identities from an exposed LDAP service.
+requires: ["service"]
+produces: ["identity"]
+backend:
+  kind: subprocess
+  binary: ldapsearch
+  argv_template: ["-x", "-H", "{target}", "-b", "{base_dn}"]
+  arguments:
+    target: {type: target, required: true}
+    base_dn: {type: string_safe, required: true}
+  output_parser: ldap_users
+  timeout_s: 120
+guidance: |
+  Use when an LDAP service is present. Produces Identity facts the exploit phase can use.

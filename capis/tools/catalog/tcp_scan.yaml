@@ -1,0 +1,17 @@
+tool_id: tcp_scan
+risk_class: recon
+description: TCP connect port scan; discovers live hosts and open services.
+requires: []                       # needs nothing but an in-scope target
+produces: ["host", "service"]
+backend:
+  kind: subprocess
+  binary: nmap
+  argv_template: ["-sT", "-Pn", "-p", "{ports}", "-oX", "-", "{target}"]
+  arguments:
+    target: {type: target, required: true}
+    ports: {type: port_spec, required: false, default: "1-1000"}
+  output_parser: nmap_xml
+  timeout_s: 300
+guidance: |
+  Use first, when a host/range is in scope but no services are known yet.
+  ports: default sweep for discovery; narrow to known-open ports for follow-ups.
