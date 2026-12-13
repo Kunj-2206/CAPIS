@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from pydantic import ValidationError
@@ -50,6 +51,10 @@ DEFAULT_ALLOWED_RISK = frozenset({RiskClass.RECON, RiskClass.ENUMERATION})
 
 # Placeholder-binary marker used by declared-but-unimplemented (operator/Tier-4) artifacts.
 _OPERATOR_BINARY = "operator-supplied"
+
+# CAPIS's packaged web-content wordlist, resolved to an absolute path; the {wordlist} derived
+# placeholder expands to this so content-discovery tools (gobuster) need no operator-supplied path.
+_WORDLIST_PATH = Path(__file__).resolve().parent / "catalog" / "wordlists" / "web-content.txt"
 
 # Conservative sanitisers for model-supplied argument values.
 _PORT_SPEC = re.compile(r"^[0-9]{1,5}(-[0-9]{1,5})?(,[0-9]{1,5}(-[0-9]{1,5})?)*$")
@@ -159,12 +164,59 @@ class ScannerExecutor(Executor):
                 out.append(token)                        # fixed literal — author-controlled
                 continue
             name = m.group(1)
+            if name == "target_url":
+                # DERIVED, not a declared arg: build the URL from the scope-validated target
+                # (+ discovered port) so a web tool can never be pointed at an out-of-scope host.
+                port = getattr(action, "port", None) or action.arguments.get("port")
+                out.append(f"http://{verified_target}" + (f":{port}" if port else ""))
+                continue
+            if name == "wordlist":
+                # DERIVED: CAPIS's packaged web-content wordlist (ships with the catalog), so a
+                # content-discovery tool works without the operator supplying a path. Absolute,
+                # so it resolves regardless of the executor's working directory.
+                out.append(str(_WORDLIST_PATH))
+                continue
             spec = backend.arguments.get(name)
             if spec is None:                             # artifact validation forbids this
                 raise ScannerError(f"template slot {{{name}}} has no declared argument")
             raw = verified_target if name == "target" else action.arguments.get(name)
-            out.append(self._resolve(name, spec, raw))
+            # the model sometimes sends a port as a JSON list (e.g. [55000]); normalise any
+            # list/tuple to a comma-separated port spec so it validates.
+            if isinstance(raw, (list, tuple)):
+                raw = ",".join(str(x) for x in raw)
+            if spec.type == "port_spec":
+                out.append(self._resolve_ports(name, spec, action, raw))
+            else:
+                out.append(self._resolve(name, spec, raw))
         return out
+
+    def _resolve_ports(self, name: str, spec: ArgSpec, action: ProposedAction, raw) -> str:
+        """Resolve a port_spec slot resiliently, because the model fills this field itself and
+        is unreliable at it. Precedence:
+
+          1. a concrete, valid port spec from the model wins (e.g. "80", "1-1000", "139,445");
+          2. benign filler — empty, or a bare word like "default"/"all"/"common" (the model
+             often writes "default" meaning "use the usual ports") — falls back to the declared
+             default sweep, then to the discovered port, instead of CRASHING the phase;
+          3. anything flag-like or carrying shell metacharacters is still rejected hard and is
+             never silently defaulted (option-injection stays a clean error).
+
+        This is why a model turn that sent ``ports='default'`` used to drain the whole recon
+        phase: it now degrades to the default sweep instead."""
+        s = "" if raw is None else str(raw).strip()
+        if s and _PORT_SPEC.match(s):                       # 1. a real port spec -> use it
+            return s
+        if s == "" or re.fullmatch(r"[A-Za-z]+", s):        # 2. empty / bare word -> fall back
+            for cand in (spec.default, getattr(action, "port", None)):
+                if cand is not None and _PORT_SPEC.match(str(cand)):
+                    return str(cand)
+            if spec.required:
+                raise ScannerError(
+                    f"{name!r}: cannot determine ports (model gave {raw!r}; no default on the "
+                    f"artifact and no discovered port on the action)")
+            return ""
+        self._sanitise(name, spec.type, s)                  # 3. flags/metachars -> clean reject
+        raise ScannerError(f"argument {name!r}={raw!r} is not a valid port spec")
 
     def _resolve(self, name: str, spec: ArgSpec, raw) -> str:
         if raw is None or raw == "":

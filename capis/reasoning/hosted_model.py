@@ -62,6 +62,7 @@ class HostedModelDecider:
             "references": list(getattr(context, "references", ())),
             "opportunities": list(getattr(context, "opportunities", ())),
             "coverage": getattr(context, "coverage", None),
+            "targets": getattr(context, "targets", {}),
         }
 
     @staticmethod

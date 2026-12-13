@@ -1,0 +1,38 @@
+tool_id: gobuster
+risk_class: enumeration
+description: >
+  Web content/endpoint discovery (gobuster dir) against a known-open HTTP service. It brute-forces
+  paths from a wordlist and reports every path that exists (with its HTTP status) as a finding —
+  admin panels, API roots, backups, well-known files, etc. This is deeper than http-enum's small
+  built-in list. It is enumeration (it discovers surface; it sends no attack payloads), but NOISIER
+  than http-enum: a wordlist run makes many requests. The wordlist ships with CAPIS; the model
+  cannot choose an arbitrary one.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: gobuster
+  # {target_url} is built from the scope-validated target (+ port); {wordlist} resolves to CAPIS's
+  # packaged web-content wordlist. -q quiet, -z no-progress (clean stdout), --no-error, -k skip TLS
+  # verify (for https), -t 50 threads.
+  argv_template:
+    - "dir"
+    - "-u"
+    - "{target_url}"
+    - "-w"
+    - "{wordlist}"
+    - "-q"
+    - "-z"
+    - "--no-error"
+    - "-k"
+    - "-t"
+    - "50"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: gobuster_text
+  timeout_s: 1200
+guidance: |
+  Use after a web/HTTP service is known open, to brute-force its paths and endpoints. Each
+  discovered path becomes its own finding with its HTTP status. Target the host:port of the web
+  service (the executor builds the URL and supplies the wordlist). Noisier than http-enum/web_content
+  but finds far more; a 301/302 to a path is still a real hit worth recording.

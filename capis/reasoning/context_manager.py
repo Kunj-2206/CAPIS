@@ -19,7 +19,7 @@ that separation (model proposes, gateway disposes) is the whole point of the con
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from capis.common.types import RiskClass
@@ -48,13 +48,15 @@ class AssembledContext:
     opportunities: tuple
     coverage: Optional[dict]
     truncated: bool
+    targets: dict = field(default_factory=dict)
 
 
 class ContextManager:
     """Builds the model's per-turn context from the registry, KG, RAG store, and queue."""
 
     def __init__(self, registry, knowledge_graph, reference_store, opportunity_queue, *,
-                 coverage=None, phase_risk: Optional[dict] = None,
+                 coverage=None, config=None, seed_targets=None,
+                 phase_risk: Optional[dict] = None,
                  max_references: int = 5, max_opportunities: int = 10,
                  char_budget: int = 8000):
         self._registry = registry
@@ -62,6 +64,8 @@ class ContextManager:
         self._refs = reference_store
         self._queue = opportunity_queue
         self._coverage = coverage
+        self._config = config                 # EngagementConfig: surfaces the authorized allowlist
+        self._seed_targets = list(seed_targets or [])   # concrete targets to begin from
         self._phase_risk = phase_risk or _DEFAULT_PHASE_RISK
         self._max_refs = max_references
         self._max_opps = max_opportunities
@@ -84,6 +88,7 @@ class ContextManager:
             opportunities=tuple(opportunities),
             coverage=self._coverage_view(phase),
             truncated=truncated,
+            targets=self._targets(),
         )
 
     # ---- pieces ----
@@ -147,6 +152,27 @@ class ContextManager:
             if isinstance(finding, dict) and finding.get("vuln_class"):
                 terms.append(str(finding["vuln_class"]))
         return terms
+
+    def _targets(self) -> dict:
+        """The concrete targets the model may act on: the authorized scope (seed targets + the
+        engagement allowlist) and the hosts/services discovered so far. Without this the model
+        sees only counts and can never name a target to scan — so it drains every phase."""
+        in_scope = list(self._seed_targets)
+        cfg = self._config
+        if cfg is not None and hasattr(cfg, "allowlist"):
+            for entry in cfg.allowlist:
+                value = getattr(entry, "value", None)
+                if value and value not in in_scope:
+                    in_scope.append(value)
+        data = self._export()
+        hosts = [h.get("ip") for h in data.get("hosts", []) if isinstance(h, dict) and h.get("ip")]
+        services = [{"host": s.get("host_ip"), "port": s.get("port"), "protocol": s.get("protocol")}
+                    for s in data.get("services", []) if isinstance(s, dict)]
+        return {"in_scope": in_scope, "discovered_hosts": hosts, "discovered_services": services}
+
+    def _export(self) -> dict:
+        export = getattr(self._kg, "export", None)
+        return (export() or {}) if callable(export) else {}
 
     def _coverage_view(self, phase: str) -> Optional[dict]:
         if self._coverage is None:

@@ -1,0 +1,32 @@
+tool_id: dalfox
+risk_class: exploit
+description: >
+  XSS scanner (dalfox) against a discovered HTTP/HTTPS service. It discovers parameters, fires
+  XSS payloads at them, and reports each injectable parameter with its proof-of-concept URL as a
+  finding. Exploit-class: it actively injects, so it is approval-gated and operator-run via the
+  exploit executor. Catches the XSS that signature scanners (nuclei/nikto) miss. (v2 CLI shown;
+  v3 users use `dalfox scan ... -f json`.)
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: dalfox
+  # v2 syntax: `dalfox url <url> --format json`. {target_url} is built from the scope-validated
+  # target (+ port). --no-color/--no-spinner keep stdout clean JSON for the parser.
+  argv_template:
+    - "url"
+    - "{target_url}"
+    - "--format"
+    - "json"
+    - "--no-color"
+    - "--no-spinner"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: dalfox_json
+  timeout_s: 3600
+guidance: |
+  Use in the exploit phase against a discovered HTTP/HTTPS web service to test for XSS. Requires
+  a discovered service and human approval. Target the host:port of the web service (the executor
+  builds the URL). Best hit rate when pointed at a specific endpoint carrying a parameter (e.g.
+  .../rest/products/search?q=); against a bare base URL dalfox mines parameters first. A verified
+  (type V) finding is recorded high severity.

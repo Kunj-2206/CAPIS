@@ -42,6 +42,11 @@ from capis.state.knowledge_graph import NodeKind
 # the single source of truth for what facts can exist in the graph.
 _FACT_KINDS = {k.value for k in NodeKind}
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
+# reserved placeholders the executor DERIVES (not declared args). {target_url} is built from
+# the scope-validated target + port, so a web tool's URL host is always the authorized host.
+# {wordlist} resolves to CAPIS's packaged web-content wordlist, so content-discovery tools
+# (gobuster) work without the operator supplying a path.
+_DERIVED_PLACEHOLDERS = {"target_url", "wordlist"}
 # the only argument types the executor knows how to validate/sanitise
 _ARG_TYPES = {"target", "port_spec", "hostname", "string_safe"}
 
@@ -80,7 +85,7 @@ class SubprocessBackend(BaseModel):
     def _placeholders_are_declared(self) -> "SubprocessBackend":
         for token in self.argv_template:
             m = _PLACEHOLDER.fullmatch(token)
-            if m and m.group(1) not in self.arguments:
+            if m and m.group(1) not in self.arguments and m.group(1) not in _DERIVED_PLACEHOLDERS:
                 raise ValueError(
                     f"argv_template placeholder '{{{m.group(1)}}}' has no matching argument")
         return self

@@ -1,0 +1,24 @@
+tool_id: nikto
+risk_class: exploit
+description: >
+  Nikto web server scanner against a discovered HTTP/HTTPS service. Actively probes the server
+  for dangerous files and CGIs, outdated components, missing security headers, and common
+  misconfigurations, reporting each reported item as a finding. Exploit-class: it actively
+  probes, so it is approval-gated. Complements nuclei with a different, server-oriented check
+  set. Operator-run via the exploit executor.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: nikto
+  # {target_url} is built from the scope-validated target (+ port), so nikto can never be
+  # pointed at an out-of-scope host. -maxtime bounds the run; -nointeractive avoids prompts.
+  argv_template: ["-h", "{target_url}", "-nointeractive", "-maxtime", "180s"]
+  arguments:
+    target: {type: target, required: true}
+  output_parser: nikto_text
+  timeout_s: 1800
+guidance: |
+  Use in the exploit phase to actively scan a discovered HTTP/HTTPS web service. Requires a
+  discovered service and human approval. Target the host:port of the web service (the executor
+  builds the URL). Produces one finding per reported item. Complements nuclei — run both.

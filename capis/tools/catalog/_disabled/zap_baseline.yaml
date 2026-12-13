@@ -1,0 +1,25 @@
+tool_id: zap_baseline
+risk_class: enumeration
+description: >
+  OWASP ZAP baseline scan (spider + PASSIVE analysis) against a known-open HTTP service.
+  It crawls the app and reports passively-observed issues — missing security headers, cookie
+  flags, information disclosure — by READING responses. It sends NO attack payloads: active
+  injection (XSS/SQLi) is zap_active, a separate exploit-class tool. Non-intrusive enumeration.
+  The scanned URL is BUILT by the executor from the scope-validated target (the {target_url}
+  placeholder), so the model cannot point ZAP at an out-of-scope host.
+requires: ["service"]
+produces: ["service", "finding"]
+backend:
+  kind: subprocess
+  binary: zap-baseline.py          # adjust to your ZAP install (zaproxy script or a docker wrapper)
+  argv_template: ["-t", "{target_url}", "-I"]   # -I: report, don't exit non-zero on warnings
+  arguments:
+    target: {type: target, required: true}
+  output_parser: zap_baseline
+  timeout_s: 900
+guidance: |
+  Use after an HTTP service is confirmed (run service_scan / http_enum first). Target the HOST;
+  the executor builds http://host:port from the scope-checked target and the discovered port.
+  Spider + passive only — no attacks. Requires ZAP installed on the executor host. NOTE: ZAP's
+  passive rules are predefined checks; this is the closest enumeration tool to a signature-based
+  scan, so keep it to observation (it records what it saw, not a CVE verdict).

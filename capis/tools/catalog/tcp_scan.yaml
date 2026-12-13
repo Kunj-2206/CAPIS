@@ -6,12 +6,51 @@ produces: ["host", "service"]
 backend:
   kind: subprocess
   binary: nmap
-  argv_template: ["-sT", "-Pn", "-p", "{ports}", "-oX", "-", "{target}"]
+  # Perf flags matter a lot with -Pn: without them nmap retransmits ~6x to every filtered port
+  # and waits on RTT timeouts, which is what made 1-1000 take ~60s and a /24 hit the hard limit.
+  #   --max-retries 2  : stop hammering dead/filtered ports (biggest speedup)
+  #   --host-timeout    : nmap gives up on a stuck host and returns partial results itself
+  #   --min-rate 750    : floor the send rate so a quiet host is still scanned quickly
+  argv_template: ["-sT", "-Pn", "-T4", "--max-retries", "2", "--host-timeout", "120s",
+                  "--min-rate", "750", "-p", "{ports}", "-oX", "-", "{target}"]
   arguments:
     target: {type: target, required: true}
-    ports: {type: port_spec, required: false, default: "1-1000"}
+    # Fast default: the common service ports, not 1-1000. A full sweep is far slower
+    # (especially with -sT -Pn, which scans every port even on a quiet host). The model
+    # may override `ports` per call, and the operator can widen the default when needed.
+    ports: {type: port_spec, required: false,
+            default: "21,22,23,25,53,80,110,135,139,143,443,445,993,995,3306,3389,5900,8000,8080,8443,8888,55000"}
   output_parser: nmap_xml
   timeout_s: 300
 guidance: |
   Use first, when a host/range is in scope but no services are known yet.
-  ports: default sweep for discovery; narrow to known-open ports for follow-ups.
+  ports: defaults to the common service ports for a quick discovery pass; pass a wider
+  range (e.g. "1-1000" or "1-65535") for a deeper sweep, or a narrow set for follow-ups.
+tool_id: tcp_scan
+risk_class: recon
+description: TCP connect port scan; discovers live hosts and open services.
+requires: []                       # needs nothing but an in-scope target
+produces: ["host", "service"]
+backend:
+  kind: subprocess
+  binary: nmap
+  # Perf flags matter a lot with -Pn: without them nmap retransmits ~6x to every filtered port
+  # and waits on RTT timeouts, which is what made 1-1000 take ~60s and a /24 hit the hard limit.
+  #   --max-retries 2  : stop hammering dead/filtered ports (biggest speedup)
+  #   --host-timeout    : nmap gives up on a stuck host and returns partial results itself
+  #   --min-rate 750    : floor the send rate so a quiet host is still scanned quickly
+  argv_template: ["-sT", "-Pn", "-T4", "--max-retries", "2", "--host-timeout", "120s",
+                  "--min-rate", "750", "-p", "{ports}", "-oX", "-", "{target}"]
+  arguments:
+    target: {type: target, required: true}
+    # Fast default: the common service ports, not 1-1000. A full sweep is far slower
+    # (especially with -sT -Pn, which scans every port even on a quiet host). The model
+    # may override `ports` per call, and the operator can widen the default when needed.
+    ports: {type: port_spec, required: false,
+            default: "21,22,23,25,53,80,110,135,139,143,443,445,993,995,3306,3389,5900,8000,8080,8443,8888,55000"}
+  output_parser: nmap_xml
+  timeout_s: 300
+guidance: |
+  Use first, when a host/range is in scope but no services are known yet.
+  ports: defaults to the common service ports for a quick discovery pass; pass a wider
+  range (e.g. "1-1000" or "1-65535") for a deeper sweep, or a narrow set for follow-ups.

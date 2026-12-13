@@ -1,0 +1,32 @@
+tool_id: httpx
+risk_class: enumeration
+description: >
+  Fast HTTP prober (ProjectDiscovery httpx) against a known-open HTTP service. In one request it
+  records the status code, page title, web-server banner, and wappalyzer-detected technology
+  stack as a fingerprint finding. Enumeration: a single probe, no attack payloads. Complements
+  nmap's http_enum with richer, faster tech detection.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: httpx
+  # {target_url} is built from the scope-validated target (+ port). -json machine output (all
+  # default probes included), plus explicit status/title/tech/web-server probes; -silent clean.
+  # Needs a recent httpx that accepts -u (ProjectDiscovery httpx, not the Python httpx library).
+  argv_template:
+    - "-u"
+    - "{target_url}"
+    - "-json"
+    - "-silent"
+    - "-nc"
+    - "-status-code"
+    - "-title"
+    - "-tech-detect"
+    - "-web-server"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: httpx_json
+  timeout_s: 300
+guidance: |
+  Use after a web/HTTP service is known open, for a fast fingerprint (status, title, server,
+  tech stack). Target the host:port of the web service. One fingerprint finding per probe.

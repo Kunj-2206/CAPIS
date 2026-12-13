@@ -1,0 +1,45 @@
+tool_id: nuclei
+risk_class: exploit
+description: >
+  Active web vulnerability scan (ProjectDiscovery Nuclei) against a discovered HTTP/HTTPS
+  service. Sends template-based probes to the web application and reports matches as findings
+  (CVEs, exposures, misconfigurations). Exploit-class: it actively probes, so it is
+  approval-gated — a human approves before it runs. Propose it in the exploit phase against a
+  discovered web/HTTP service (e.g. an app on port 80/443/8080/8443). Note: findings are
+  template (signature) matches, attributed to nuclei.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: nuclei
+  # {target_url} is built from the scope-validated target (+ discovered port), so nuclei can
+  # never be pointed at an out-of-scope host. JSONL on stdout is parsed by nuclei_jsonl.
+  # `info` IS included: against custom web apps (e.g. OWASP Juice Shop) most matches — tech
+  # detection, missing security headers, exposed files — are info-level, and excluding them
+  # leaves the scan looking empty. `-nc` = no ANSI colour so the JSONL parses cleanly.
+  # `-ni` disables interactsh/OAST templates: against an isolated target they only WAIT for
+  # out-of-band callbacks that never arrive — that is what made a scan take ~18 minutes.
+  # `-timeout`/`-retries` bound slow requests so a few dead endpoints cannot stall the run.
+  argv_template:
+    - "-u"
+    - "{target_url}"
+    - "-jsonl"
+    - "-silent"
+    - "-nc"
+    - "-ni"
+    - "-timeout"
+    - "5"
+    - "-retries"
+    - "1"
+    - "-severity"
+    - "info,low,medium,high,critical"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: nuclei_jsonl
+  timeout_s: 1800
+guidance: |
+  Use in the exploit phase to actively scan a discovered HTTP/HTTPS web service for
+  vulnerabilities. Requires a discovered service and human approval. Target the host:port of
+  the web service (the executor builds the URL from the scope-validated target). Produces
+  findings from matched templates. This is the web exploit tool to propose once a web service
+  has been found and fingerprinted.

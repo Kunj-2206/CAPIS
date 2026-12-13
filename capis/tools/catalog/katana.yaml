@@ -1,0 +1,32 @@
+tool_id: katana
+risk_class: enumeration
+description: >
+  Web crawler/spider (ProjectDiscovery katana) against a known-open HTTP service. It follows
+  links AND parses JavaScript to enumerate the application's real endpoints — including the API
+  routes of a single-page app that path brute-forcing and nmap miss — recording each discovered
+  URL (with HTTP status) as a finding. Enumeration: it maps surface; it sends no attack payloads.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: katana
+  # {target_url} is built from the scope-validated target (+ port). -jsonl machine output,
+  # -silent clean, -nc no colour, -d crawl depth, -timeout per-request bound.
+  argv_template:
+    - "-u"
+    - "{target_url}"
+    - "-jsonl"
+    - "-silent"
+    - "-nc"
+    - "-d"
+    - "3"
+    - "-timeout"
+    - "10"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: katana_jsonl
+  timeout_s: 1200
+guidance: |
+  Use after a web/HTTP service is known open, to crawl it and enumerate endpoints — especially
+  for a JS SPA like OWASP Juice Shop, where it extracts the /rest/... API routes. Each discovered
+  URL becomes its own finding. Target the host:port of the web service.

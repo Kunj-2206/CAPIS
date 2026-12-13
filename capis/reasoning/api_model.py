@@ -34,7 +34,7 @@ from capis.reasoning.hosted_model import HostedModelDecider
 
 # Sensible default model (configurable via arg or the CAPIS_MODEL_ID env var).
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-5"
-DEFAULT_OPENAI_MODEL = "gpt-5"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 _FIRST_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
@@ -139,6 +139,18 @@ class AnthropicProvider:
                               "retrying without it (upgrade the SDK to control effort).")
         return self._client.messages.create(**kw)
 
+    def analyze(self, system: str, user: str) -> Optional[str]:
+        """Free-form completion (no JSON parsing): used to produce a narrative analysis of the
+        collected facts for the report. Degrades to ``None`` on any error, like ``complete``."""
+        try:
+            resp = self._client.messages.create(
+                model=self.model, max_tokens=self.max_tokens, system=system,
+                messages=[{"role": "user", "content": user}])
+            return _text_of(resp) or None
+        except Exception as e:                            # noqa: BLE001 — analysis is best-effort
+            _log_error(self._log, self.model, e)
+            return None
+
 
 def _log_decision(log, model: str, raw: str, decision: Optional[str]) -> None:
     """Emit one per-turn line showing what the model decided, so a live run is visibly the
@@ -237,6 +249,7 @@ class OpenAIProvider:
         self.max_tokens = max_tokens
         self._on_error = on_error
         self._log = logger
+        self._token_param = None          # resolved on first call: max_completion_tokens|max_tokens
 
         if client is not None:
             self._client = client
@@ -253,14 +266,37 @@ class OpenAIProvider:
                 "the 'openai' package is not installed; `pip install openai`") from e
         self._client = openai.OpenAI(api_key=key, timeout=timeout, max_retries=max_retries)
 
+    def _create_chat(self, messages):
+        """Call chat.completions, handling the max_tokens vs max_completion_tokens split across
+        OpenAI model generations. Newer models (gpt-5/6, o-series) REQUIRE max_completion_tokens
+        and reject max_tokens; older ones accept only max_tokens. Try the modern name first, fall
+        back to the legacy one on a parameter error, and remember which this model accepts so only
+        the first call ever pays the retry. This is why the analysis call failed with
+        'Unsupported parameter: max_tokens ... Use max_completion_tokens' — now handled."""
+        order = (["max_completion_tokens", "max_tokens"] if self._token_param is None
+                 else [self._token_param])
+        last = None
+        for param in order:
+            try:
+                resp = self._client.chat.completions.create(
+                    model=self.model, messages=messages, **{param: self.max_tokens})
+                self._token_param = param                 # cache the accepted name
+                return resp
+            except Exception as e:                        # noqa: BLE001
+                last = e
+                m = str(e).lower()
+                # fall through to the other name ONLY on a token-parameter error; re-raise
+                # anything else (bad key, rate limit, model not found) immediately.
+                if len(order) > 1 and ("max_tokens" in m or "max_completion_tokens" in m
+                                       or isinstance(e, TypeError)):
+                    continue
+                raise
+        raise last
+
     def complete(self, request: dict) -> Optional[str]:
         try:
-            resp = self._client.chat.completions.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                messages=[{"role": "system", "content": _SYSTEM},
-                          {"role": "user", "content": _render_user(request)}],
-            )
+            resp = self._create_chat([{"role": "system", "content": _SYSTEM},
+                                      {"role": "user", "content": _render_user(request)}])
             text = resp.choices[0].message.content or ""
             decision = _extract_json(text)
             _log_decision(self._log, self.model, text, decision)
@@ -271,10 +307,31 @@ class OpenAIProvider:
                 self._on_error(e)
             return None
 
+    def analyze(self, system: str, user: str) -> Optional[str]:
+        """Free-form completion (no JSON parsing) for the report's findings analysis. Best-effort:
+        any error becomes ``None`` rather than crashing the run."""
+        try:
+            resp = self._create_chat([{"role": "system", "content": system},
+                                      {"role": "user", "content": user}])
+            return (resp.choices[0].message.content or "") or None
+        except Exception as e:                        # noqa: BLE001 — analysis is best-effort
+            _log_error(self._log, self.model, e)
+            return None
+
 
 # --------------------------------------------------------------------------- factory
 
 _PROVIDERS = {"anthropic": AnthropicProvider, "openai": OpenAIProvider}
+
+
+def build_api_backend(provider: str = "openai", **kwargs):
+    """Build the raw provider backend (has ``complete`` AND ``analyze``). Use this when you need
+    the free-form ``analyze`` for the report; use ``build_api_model`` when you only need the
+    action-proposing decider."""
+    key = provider.lower().strip()
+    if key not in _PROVIDERS:
+        raise ModelConfigError(f"unknown provider {provider!r}; one of {sorted(_PROVIDERS)}")
+    return _PROVIDERS[key](**kwargs)
 
 
 def build_api_model(provider: str = "openai", **kwargs) -> HostedModelDecider:
@@ -284,11 +341,7 @@ def build_api_model(provider: str = "openai", **kwargs) -> HostedModelDecider:
     ``ProposedAction`` or ``None``. Raises ``ModelConfigError`` (loud, no fallback) when the
     provider cannot be configured — e.g. the API key env var is unset.
     """
-    key = provider.lower().strip()
-    if key not in _PROVIDERS:
-        raise ModelConfigError(f"unknown provider {provider!r}; one of {sorted(_PROVIDERS)}")
-    backend = _PROVIDERS[key](**kwargs)
-    return HostedModelDecider(complete=backend.complete)
+    return HostedModelDecider(complete=build_api_backend(provider, **kwargs).complete)
 
 
 # --------------------------------------------------------------------------- prompt / parse
@@ -308,10 +361,22 @@ def _render_user(request: dict) -> str:
         "validated_opportunities": request.get("opportunities", []),
         "reference_notes": request.get("references", []),
         "coverage_diagnostic": request.get("coverage"),
+        "in_scope_targets": (request.get("targets") or {}).get("in_scope", []),
+        "discovered_hosts": (request.get("targets") or {}).get("discovered_hosts", []),
+        "discovered_services": (request.get("targets") or {}).get("discovered_services", []),
     }
     return (
         "Current engagement context (JSON below). Choose the single best next action for the "
-        "'" + str(request.get("phase")) + "' phase, or declare the phase drained.\n\n"
+        "'" + str(request.get("phase")) + "' phase, or declare the phase drained.\n"
+        "Targeting rules:\n"
+        "- Prefer a SPECIFIC host as the target: a 'discovered_hosts' entry, or a single IP or "
+        "hostname from 'in_scope_targets'. Do NOT scan a whole subnet/CIDR (e.g. a /24) unless no "
+        "specific host is known — a -Pn subnet sweep is very slow and usually times out.\n"
+        "- At the start of recon the knowledge graph is empty, so begin with the first specific "
+        "in-scope host, not the subnet.\n"
+        "- Web/HTTP exploit tools (e.g. nuclei) apply ONLY once a web service (http/https, or an "
+        "HTTP service on any port) has been discovered. If the discovered services are non-web "
+        "(e.g. SMB, RPC, VNC), do not propose web exploit tools for them.\n\n"
         + json.dumps(brief, indent=2, default=str)
     )
 

@@ -6,7 +6,11 @@ produces: ["service", "finding"]   # enriches services; may record a behavioural
 backend:
   kind: subprocess
   binary: nmap
-  argv_template: ["-sV", "-Pn", "-p", "{ports}", "-oX", "-", "{target}"]
+  # -T4 (was missing) + perf caps so version detection on a filtered host doesn't drag:
+  #   --max-retries 2, --host-timeout 120s as in tcp_scan; --version-intensity 5 sends fewer
+  #   version probes than the default 7 (faster, still accurate on common services).
+  argv_template: ["-sV", "-Pn", "-T4", "--max-retries", "2", "--host-timeout", "120s",
+                  "--version-intensity", "5", "-p", "{ports}", "-oX", "-", "{target}"]
   arguments:
     target: {type: target, required: true}
     ports: {type: port_spec, required: true}

@@ -1,0 +1,38 @@
+tool_id: http_enum
+risk_class: enumeration
+description: >
+  Deep service/version + HTTP fingerprint on a known-open port: nmap -sV plus the SAFE,
+  non-intrusive HTTP discovery scripts (server header, page title, generic banner). It
+  identifies WHAT is running (e.g. Apache 2.4.41 on Ubuntu), its version, and the web
+  server/title — by reading what the target advertises. This is enumeration, NOT a
+  vulnerability scan: it sends no attack payloads, and the script set is fixed by the
+  artifact author (the model cannot widen it). Finding XSS/SQLi is active exploitation and
+  belongs to the operator's sealed-lab (Tier-4) executor, not here.
+requires: ["service"]
+produces: ["service", "finding"]
+backend:
+  kind: subprocess
+  binary: nmap
+  # FIXED command. The model fills {target} and {ports}; the -sV, the safe script set and the
+  # flags are baked in and are NOT model-controllable.
+  argv_template:
+    - "-sV"
+    - "-Pn"
+    - "-T4"
+    - "-p"
+    - "{ports}"
+    - "--script"
+    - "banner,http-server-header,http-title,http-headers"
+    - "-oX"
+    - "-"
+    - "{target}"
+  arguments:
+    target: {type: target, required: true}
+    ports: {type: port_spec, required: true}
+  output_parser: nmap_fingerprint
+  timeout_s: 600
+guidance: |
+  Use after a port is known open, to identify the service, its version and (if HTTP) the web
+  server, title and headers. Non-intrusive fingerprinting only — it reads banners/headers and
+  sends no attack payloads. For OS detection run nmap as admin/root with -O (a separate,
+  privileged step). For XSS/SQLi you need the operator's exploit executor.

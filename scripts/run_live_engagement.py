@@ -39,6 +39,7 @@ in code; this live path is recon/enumeration only.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -51,7 +52,8 @@ from capis.control.scope import ScopeEnforcer
 from capis.engagement.config import EngagementConfig
 from capis.engagement.kill_switch import KillSwitch
 from capis.engagement.orchestrator import EngagementOrchestrator
-from capis.reasoning.api_model import build_api_model, ModelConfigError
+from capis.reasoning.api_model import (build_api_backend, ModelConfigError)
+from capis.reasoning.hosted_model import HostedModelDecider
 from capis.reasoning.context_manager import ContextManager
 from capis.reasoning.reference_store import ReferenceStore
 from capis.state.coverage import Coverage
@@ -59,11 +61,13 @@ from capis.state.knowledge_graph import KnowledgeGraph
 from capis.state.opportunity_queue import OpportunityQueue
 from capis.state.planner import Planner
 from capis.state.verifier import Verifier
-from capis.output.reporting import ReportingEngine
+from capis.output.reporting import ReportingEngine, render_markdown
 from capis.tools.parser_service import ParserService
 from capis.tools.parsers import ParserRegistry
 from capis.tools.registry import ToolRegistry
 from capis.tools.scanner_executor import ScannerExecutor
+from capis.tools.exploit_executor import OperatorExploitExecutor
+from capis.tools.dispatch_executor import DispatchExecutor
 
 DEFAULT_CONFIG = ROOT / "examples" / "engagement.example.yaml"
 
@@ -108,12 +112,53 @@ class _LoudAudit(AuditLog):
                 self.counts["executed_ok"] += 1
             else:
                 self.counts["executed_err"] += 1
-            print(f"  turn . nmap {event.get('tool_id')} -> status={status} "
+            print(f"  turn . exec {event.get('tool_id')} -> status={status} "
                   f"cost={event.get('cost')}")
 
 
+class _InsightExecutor:
+    """Wraps the real executor and prints the FULL result of every run — status, timing, the
+    error message on failure, and a snippet of the raw tool output on success. This is the
+    missing 'what did each tool actually do (or why not)' view. It changes nothing: it calls
+    the wrapped executor, prints, and returns its result unchanged."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def execute(self, action):
+        result = self._inner.execute(action)
+        status = getattr(getattr(result, "status", None), "value", str(getattr(result, "status", "?")))
+        where = f"{action.target}:{action.port}" if getattr(action, "port", None) else action.target
+        print(f"    · insight: {action.tool_id} -> {where}  status={status}  "
+              f"({getattr(result, 'duration_s', 0)}s)")
+        err = getattr(result, "error", None)
+        if err:
+            print(f"        why it did NOT produce a result: {err}")
+        payload = getattr(result, "payload", None)
+        text = "" if payload is None else str(payload).strip()
+        if text:
+            print(f"        raw output ({len(text)} chars):")
+            print("        | " + text[:1200].replace("\n", "\n        | ")
+                  + (" …[truncated]" if len(text) > 1200 else ""))
+        elif status == "ok":
+            # ran cleanly but produced nothing on stdout — say so, so an empty scan is never
+            # mistaken for a silent failure (e.g. a severity filter that dropped every match).
+            print("        raw output: (empty — the tool ran OK but returned nothing on stdout)")
+        return result
+
+class SealedLab(OperatorExploitExecutor):
+    def _invoke(self, argv, action):
+        import subprocess
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=1800, shell=False)
+        out = (p.stdout or "").strip()
+        if out:
+            return p.stdout
+        # no stdout — surface the exit code + stderr so an empty scan explains itself
+        tail = "\n".join((p.stderr or "").strip().splitlines()[-15:]) or "(stderr empty too)"
+        return f"[{argv[0]} exit={p.returncode}; no stdout. stderr tail:]\n{tail}"
+                
 def build(target: str, provider: str, config_path: Path,
-          audit: AuditLog | None = None) -> EngagementOrchestrator:
+          audit: AuditLog | None = None, approver=None):
     cfg = EngagementConfig.load(config_path)
     kg = KnowledgeGraph()
     audit = audit or AuditLog()
@@ -121,25 +166,37 @@ def build(target: str, provider: str, config_path: Path,
     scope = ScopeEnforcer(cfg)
     ks = KillSwitch()
 
-    gateway = PolicyGateway(cfg, scope, classify_risk=registry.risk_of, audit_sink=audit.record)
+    gateway = PolicyGateway(cfg, scope, classify_risk=registry.risk_of,
+                            approver=approver, audit_sink=audit.record)
     references = ReferenceStore()
     queue = OpportunityQueue()
     coverage = Coverage(kg)
-    context = ContextManager(registry, kg, references, queue, coverage=coverage)
+    context = ContextManager(registry, kg, references, queue, coverage=coverage,
+                             config=cfg, seed_targets=[target])
 
     # BOTH live: a real model proposes, a real executor scans. `logger=print` makes every
     # turn's model decision (and any API error) visible, so a live run is plainly the model
     # deciding — and the _LoudAudit prints the gateway decision + nmap result each turn.
-    model = build_api_model(provider, logger=print)      # raises loud if the API key is unset
-    executor = ScannerExecutor(registry, scope, kill_switch=ks)
+    backend = build_api_backend(provider, logger=print)  # raises loud if the API key is unset
+    model = HostedModelDecider(complete=backend.complete)   # the action-proposing decider seam
+    # Two real executors behind one dispatcher. recon/enum -> scanner (runs nmap). exploit-class
+    # -> OperatorExploitExecutor, which is FAIL-CLOSED by default: an approved exploit action is
+    # scope-verified and its argv built, but nothing runs until you wire a sealed-lab subclass.
+    # Swap `exploit=` for your sealed-lab executor to actually run exploit tools in your lab.
+    scanner = ScannerExecutor(registry, scope, kill_switch=ks)
+    exploit = SealedLab(registry, scope, kill_switch=ks)
+    executor = _InsightExecutor(DispatchExecutor(registry, recon=scanner, exploit=exploit))
     parsers = ParserService(registry, ParserRegistry.default(), kg)
 
-    return EngagementOrchestrator(
+    orch = EngagementOrchestrator(
         config=cfg, gateway=gateway, context_manager=context, model=model,
         executor=executor, parsers=parsers, knowledge_graph=kg, coverage=coverage,
         reporting=ReportingEngine(knowledge_graph=kg, audit_log=audit),
         opportunity_queue=queue, planner=Planner(kg, registry), verifier=Verifier(kg, registry),
         audit_log=audit, kill_switch=ks)
+    # backend is returned too so main() can run a free-form LLM ANALYSIS of the collected facts
+    # for the report (separate from the per-turn action-proposing calls).
+    return orch, kg, backend
 
 
 def _honest_summary(report: dict, counts: dict) -> str:
@@ -153,7 +210,7 @@ def _honest_summary(report: dict, counts: dict) -> str:
         f"  allowed by the gateway   : {c['executed_ok'] + c['executed_err']}",
         f"  denied by the gateway    : {c['denied']}  (e.g. out of scope / wrong port)",
         f"  held for approval        : {c['pending_approval']}  (exploit-class, no approver wired)",
-        f"nmap actually invoked      : {c['nmap_runs']} time(s)  "
+        f"tools actually executed    : {c['nmap_runs']} time(s)  "
         f"(ok={c['executed_ok']}, error={c['executed_err']})",
     ]
     if c["proposed"] == 0:
@@ -177,17 +234,88 @@ def _honest_summary(report: dict, counts: dict) -> str:
     return "\n".join(lines)
 
 
+def _console_approver(action, risk) -> bool:
+    """Human-in-the-loop seam the gateway calls for exploit-class (require-approval) tools.
+    Returns True to AUTHORIZE, False to DENY. Without an approver wired, such actions stay
+    PENDING_APPROVAL and never run."""
+    port = f":{action.port}" if action.port else ""
+    answer = input(f"\n  >>> APPROVE exploit action  {action.tool_id} ({risk.value}) -> "
+                   f"{action.target}{port} ?  [y/N] ")
+    return answer.strip().lower() in ("y", "yes")
+
+
+_ANALYSIS_SYSTEM = (
+    "You are a senior penetration-test analyst writing the findings analysis for an AUTHORIZED "
+    "engagement report. You are given ONLY the facts the recon/enumeration phase collected "
+    "(hosts, services, versions, fingerprint findings). Analyse them: summarise the attack "
+    "surface, and for each notable service give security-relevant observations (exposure, "
+    "default/weak-auth risk, notable versions) and the next NON-INTRUSIVE enumeration or "
+    "verification step an operator should take. Cite the specific host:port. Do NOT write exploit "
+    "code, payloads, or step-by-step intrusion instructions — observations and recommended checks "
+    "only. If the collected data is thin, say so plainly rather than speculating."
+)
+
+
+def _llm_findings_analysis(backend, kg) -> str:
+    """Send the collected KG facts to the LLM for a narrative findings analysis. This is the step
+    that puts the model's reasoning about the RESULTS into the report (the per-turn calls only
+    choose the next action). Best-effort: returns '' if there is nothing to analyse or the call
+    fails."""
+    data = kg.export() if hasattr(kg, "export") else {}
+    hosts = data.get("hosts", []) or []
+    services = data.get("services", []) or []
+    findings = data.get("findings", []) or []
+    if not (hosts or services or findings):
+        return ""
+    brief = {
+        "hosts": [{"ip": h.get("ip"), "hostname": h.get("hostname")} for h in hosts],
+        "services": [{"endpoint": f"{s.get('host_ip')}:{s.get('port')}/{s.get('protocol', 'tcp')}",
+                      "service": s.get("product") or s.get("banner") or "unknown"} for s in services],
+        "findings": [{"subject": f.get("subject_id"), "class": f.get("vuln_class"),
+                      "severity": f.get("severity"), "detail": f.get("detail")} for f in findings],
+    }
+    user = ("Collected facts from an authorized engagement (JSON). Write the findings analysis.\n\n"
+            + json.dumps(brief, indent=2, default=str))
+    return (backend.analyze(_ANALYSIS_SYSTEM, user) or "").strip()
+
+
+def _print_discovered(kg) -> None:
+    """Print the concrete hosts / services / findings in the knowledge graph — the 'what did
+    we actually discover' that the counts-only state summary leaves out."""
+    data = kg.export() if hasattr(kg, "export") else {}
+    hosts = data.get("hosts", []) or []
+    services = data.get("services", []) or []
+    findings = data.get("findings", []) or []
+    print("\n--- what was discovered ---")
+    if not (hosts or services or findings):
+        print("  (nothing recorded in the knowledge graph)")
+        return
+    for h in hosts:
+        name = f" ({h.get('hostname')})" if h.get("hostname") else ""
+        print(f"  host     {h.get('ip')}{name}")
+    for s in services:
+        label = s.get("product") or s.get("banner") or "unknown service"
+        print(f"  service  {s.get('host_ip')}:{s.get('port')}/{s.get('protocol', 'tcp')}  {label}")
+    for f in findings:
+        print(f"  finding  {f.get('subject_id')}  {f.get('vuln_class')} ({f.get('severity')})")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Run the full live loop (real model + real scanner).")
     p.add_argument("target", help="an in-scope host for the engagement (used by the demo's "
                                   "reference note; the model proposes targets from scope)")
     p.add_argument("--provider", default="anthropic", choices=["anthropic", "openai"])
     p.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p.add_argument("--approve", action="store_true",
+                   help="prompt for human approval of exploit-class actions at the console; "
+                        "without it they stay PENDING_APPROVAL and never run")
     args = p.parse_args(argv)
 
     audit = _LoudAudit()
+    approver = _console_approver if args.approve else None
     try:
-        orch = build(args.target, args.provider, Path(args.config), audit=audit)
+        orch, kg, backend = build(args.target, args.provider, Path(args.config),
+                                  audit=audit, approver=approver)
     except ModelConfigError as e:
         print(f"cannot start: {e}", file=sys.stderr)
         return 2
@@ -198,7 +326,21 @@ def main(argv=None) -> int:
     print("turns        :", report["termination"]["turns"])
     print("state        :", report["summary"])
     print("coverage     :", report["coverage"]["explored_fraction"])
+    _print_discovered(kg)
     print(_honest_summary(report, audit.counts))
+
+    # Hand the collected facts to the LLM for a narrative analysis — the step that puts the
+    # model's reasoning about the RESULTS (not just the next action) into the report.
+    print("\n--- LLM analysis of findings ---")
+    analysis = _llm_findings_analysis(backend, kg)
+    print(analysis if analysis else "  (no facts to analyse, or the analysis call returned nothing)")
+
+    md = render_markdown(report)
+    if analysis:
+        md += "\n\n## LLM analysis of findings\n\n" + analysis + "\n"
+    out = ROOT / "exploration_report.md"
+    out.write_text(md, encoding="utf-8")
+    print(f"\nFull exploration report written to {out}")
     return 0
 
 
