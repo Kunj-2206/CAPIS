@@ -1,0 +1,48 @@
+tool_id: wapiti
+risk_class: exploit
+description: >
+  Full black-box web application vulnerability scan (Wapiti) against a discovered HTTP/HTTPS
+  service. Wapiti crawls the app — extracting links and FORMS — and attacks every parameter it
+  finds, with modules for XSS, SQL injection (error- and time-based), command/code execution,
+  path traversal and file inclusion, XXE, SSRF, CRLF, open redirect, LDAP injection, CSRF and
+  security-header/misconfiguration checks. This is the broadest single DAST engine in the kit — a
+  different engine from nuclei/nikto/ZAP. Exploit-class: it actively injects payloads, so it is
+  approval-gated and operator-run via the exploit executor. NOTE: it does NOT find IDOR / broken
+  access control (a logic flaw automated scanners cannot confirm — that needs multi-identity
+  testing).
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: wapiti
+  # {target_url} is built from the scope-validated target (+ port). Wapiti writes its JSON report
+  # to a file, so {report_json} resolves to a temp path the executor reads back as the payload.
+  #   --scope folder : scan the base path and below   -m common : the standard attack-module set
+  #   -l 1           : default level                   --max-scan-time 600 : self-stop at 10 min
+  #   --flush-session: fresh scan each run             -f json -o {report_json} : machine report
+  argv_template:
+    - "-u"
+    - "{target_url}"
+    - "--scope"
+    - "folder"
+    - "-m"
+    - "common"
+    - "-l"
+    - "1"
+    - "--max-scan-time"
+    - "600"
+    - "--flush-session"
+    - "-f"
+    - "json"
+    - "-o"
+    - "{report_json}"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: wapiti_json
+  timeout_s: 900
+guidance: |
+  Use in the exploit phase for a comprehensive, crawl-and-attack scan of a discovered HTTP/HTTPS
+  web service — it covers more input/injection classes than any other single tool here. Requires
+  a discovered service and human approval. Target the host:port of the web service (the executor
+  builds the URL and captures the JSON report). --max-scan-time bounds the run so it writes its
+  report before the executor timeout. It does NOT detect IDOR / broken access control.

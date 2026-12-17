@@ -45,8 +45,11 @@ _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 # reserved placeholders the executor DERIVES (not declared args). {target_url} is built from
 # the scope-validated target + port, so a web tool's URL host is always the authorized host.
 # {wordlist} resolves to CAPIS's packaged web-content wordlist, so content-discovery tools
-# (gobuster) work without the operator supplying a path.
-_DERIVED_PLACEHOLDERS = {"target_url", "wordlist"}
+# (gobuster) work without the operator supplying a path. {target_fuzz} is {target_url}/FUZZ for
+# ffuf — the FUZZ keyword stays on the scope-validated host, so fuzzing can't leave scope.
+# {report_json} is a unique temp file for tools that write their report to a file (e.g. wapiti);
+# the executor substitutes the path, then reads the file back as the payload after the run.
+_DERIVED_PLACEHOLDERS = {"target_url", "wordlist", "target_fuzz", "report_json"}
 # the only argument types the executor knows how to validate/sanitise
 _ARG_TYPES = {"target", "port_spec", "hostname", "string_safe"}
 

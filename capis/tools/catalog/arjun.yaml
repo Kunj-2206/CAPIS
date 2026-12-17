@@ -1,0 +1,36 @@
+tool_id: arjun
+risk_class: enumeration
+description: >
+  Hidden HTTP parameter discovery (Arjun) against a known-open HTTP service. Arjun fuzzes a large
+  built-in dictionary of parameter names against an endpoint and reports the ones the application
+  actually accepts — the undocumented ?debug=, ?admin=, ?id= inputs that crawlers and content
+  scanners never see. Each discovered parameter becomes a finding and is a prime target for the
+  injection tools (sqlmap, dalfox) and for access-control testing. Enumeration: it discovers
+  input surface; it sends parameter names, not attack payloads. It uses its own built-in
+  wordlist, so no path is needed.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: arjun
+  # {target_url} is built from the scope-validated target (+ port). Arjun writes JSON to a file,
+  # so {report_json} resolves to a temp path the executor reads back as the payload. -t threads,
+  # -q quiet console (we read the JSON file, not stdout).
+  argv_template:
+    - "-u"
+    - "{target_url}"
+    - "-oJ"
+    - "{report_json}"
+    - "-t"
+    - "20"
+    - "-q"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: arjun_json
+  timeout_s: 600
+guidance: |
+  Use after a web/HTTP service is known open, to discover hidden/undocumented parameters on an
+  endpoint — the inputs that content discovery (ffuf/gobuster) and crawling (katana) miss. Each
+  discovered parameter becomes a finding; feed those to sqlmap/dalfox for injection testing.
+  Target the host:port (or a specific endpoint) of the web service; the executor builds the URL
+  and captures the JSON output.

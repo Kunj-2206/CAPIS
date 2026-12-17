@@ -13,8 +13,9 @@ backend:
   kind: subprocess
   binary: gobuster
   # {target_url} is built from the scope-validated target (+ port); {wordlist} resolves to CAPIS's
-  # packaged web-content wordlist. -q quiet, -z no-progress (clean stdout), --no-error, -k skip TLS
-  # verify (for https), -t 50 threads.
+  # packaged web-content wordlist. -q quiet (suppresses the banner); gobuster's progress goes to
+  # stderr so it never pollutes the stdout we parse — no -z needed. --no-error hide request errors,
+  # -k skip TLS verify (for https), -t 50 threads.
   argv_template:
     - "dir"
     - "-u"
@@ -22,7 +23,6 @@ backend:
     - "-w"
     - "{wordlist}"
     - "-q"
-    - "-z"
     - "--no-error"
     - "-k"
     - "-t"

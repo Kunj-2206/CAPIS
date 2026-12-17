@@ -1,0 +1,37 @@
+tool_id: ffuf
+risk_class: enumeration
+description: >
+  Web content discovery / fuzzing (ffuf, "Fuzz Faster U Fool" — a Kali staple) against a
+  known-open HTTP service. It requests each wordlist entry as a path under the target and reports
+  those that exist as findings. Unlike gobuster, ffuf AUTO-CALIBRATES (-ac): it learns the
+  catch-all response a single-page app returns for every path and filters it out, so it works
+  cleanly on SPAs like OWASP Juice Shop. Enumeration: content discovery, no attack payloads. The
+  URL and wordlist are built by the executor; the model only picks the target.
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: ffuf
+  # {target_fuzz} = http://host:port/FUZZ (FUZZ = where ffuf substitutes each wordlist entry, kept
+  # on the scope-validated host). {wordlist} = CAPIS's packaged list. -ac auto-calibrate (the SPA
+  # /wildcard filter), -json newline-delimited JSON on stdout, -t threads, -maxtime bounds the run.
+  argv_template:
+    - "-u"
+    - "{target_fuzz}"
+    - "-w"
+    - "{wordlist}"
+    - "-ac"
+    - "-json"
+    - "-t"
+    - "50"
+    - "-maxtime"
+    - "180"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: ffuf_json
+  timeout_s: 600
+guidance: |
+  Use after a web/HTTP service is known open, to discover its paths — the SPA-friendly
+  alternative to gobuster (auto-calibration filters the catch-all response that breaks path
+  brute-forcers). Each discovered path becomes a finding. Target the host:port of the web service
+  (the executor builds the /FUZZ URL and supplies the wordlist).

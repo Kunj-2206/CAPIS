@@ -1,7 +1,7 @@
 # Exploration Report — ENG-2026-001
 
-- **Outcome:** exploration_done — all permitted phases drained (model surfaced no new reachable action); 20 opportunity(ies) left unpursued
-- **Turns:** 10 · **Final phase:** done
+- **Outcome:** exploration_done — all permitted phases drained (model surfaced no new reachable action); 29 opportunity(ies) left unpursued
+- **Turns:** 8 · **Final phase:** done
 - **Coverage (diagnostic):** 100% — _DIAGNOSTIC ONLY — an estimate of the surface explored, not a guarantee that the target is fully assessed._
 
 ## Discovered state
@@ -10,82 +10,95 @@
 - Identities: 0
 - Credentials: 0
 - Accesses: 0
-- Findings: 1
+- Findings: 2
 
 ## Budget
-- Actions: 10 / 200
-- Exploit actions: 0 / 20
-- Time: 8.946 / 120 min
+- Actions: 8 / 200
+- Exploit actions: 3 / 20
+- Time: 7.937 / 120 min
 
 ## Findings
 
 | Subject | Class | Severity | Detail |
 |---|---|---|---|
-| host:10.0.0.139 | http_fingerprint | info | httpx http://10.0.0.139:80: status 200; title='OWASP Juice Shop' |
+| host:10.0.0.139 | wapiti_content_security_policy_configuration | low | Content Security Policy Configuration: CSP is not set for URL: http://10.0.0.139/ at / |
+| host:10.0.0.139 | wapiti_unencrypted_channels | low | Unencrypted Channels: No HTTPS redirection for this host. All HTTP requests are served in clear text. at / |
 
 ## Impact
 _No access or credentials captured._
 
 ## Opportunities (unpursued)
-- Pending: 20 · unique: 20 · duplicates dropped: 81
+- Pending: 29 · unique: 29 · duplicates dropped: 119
 
 ## Remediation (suggested)
-- **host:10.0.0.139** — Reduce the exposure behind 'http_fingerprint' on host:10.0.0.139; validate against the captured evidence before acting. _(suggested — derived from observed state, not a signature match)_
+- **host:10.0.0.139** — Reduce the exposure behind 'wapiti_content_security_policy_configuration' on host:10.0.0.139; validate against the captured evidence before acting. _(suggested — derived from observed state, not a signature match)_
+- **host:10.0.0.139** — Reduce the exposure behind 'wapiti_unencrypted_channels' on host:10.0.0.139; validate against the captured evidence before acting. _(suggested — derived from observed state, not a signature match)_
 
 ## Decision trail
-- Audit events: 45 · integrity verified: True
-- By event: {'orchestrator': 25, 'gateway_decision': 10, 'execution_result': 10}
+- Audit events: 37 · integrity verified: True
+- By event: {'orchestrator': 21, 'gateway_decision': 8, 'execution_result': 8}
 
 ## Timeline
 - turn 0 [-] **start**: engagement ENG-2026-001
 - turn 1 [recon] **proposed**: tcp_scan -> 10.0.0.139
-- turn 1 [recon] **executed**: tcp_scan status=ok +facts=9 +opps=20
+- turn 1 [recon] **executed**: tcp_scan status=ok +facts=11 +opps=29
 - turn 2 [recon] **proposed**: tcp_scan -> 10.0.0.139
-- turn 2 [recon] **executed**: tcp_scan status=ok +facts=2 +opps=0
+- turn 2 [recon] **executed**: tcp_scan status=ok +facts=0 +opps=0
 - turn 3 [recon] **proposed**: tcp_scan -> 10.0.0.139
 - turn 3 [recon] **executed**: tcp_scan status=ok +facts=0 +opps=0
-- turn 4 [recon] **proposed**: tcp_scan -> 10.0.0.139
-- turn 4 [recon] **executed**: tcp_scan status=timeout +facts=0 +opps=0
-- turn 4 [recon] **advance**: stagnation drained phase 'recon'
-- turn 5 [enumeration] **proposed**: service_scan -> 10.0.0.139
-- turn 5 [enumeration] **executed**: service_scan status=ok +facts=0 +opps=0
-- turn 6 [enumeration] **proposed**: service_scan -> 10.0.0.139
-- turn 6 [enumeration] **executed**: service_scan status=ok +facts=0 +opps=0
-- turn 6 [enumeration] **advance**: stagnation drained phase 'enumeration'
-- turn 7 [exploit] **proposed**: gobuster -> 10.0.0.139
-- turn 7 [exploit] **executed**: gobuster status=error +facts=0 +opps=0
-- turn 8 [exploit] **proposed**: httpx -> 10.0.0.139
-- turn 8 [exploit] **executed**: httpx status=ok +facts=2 +opps=0
-- turn 9 [exploit] **proposed**: gobuster -> 10.0.0.139
-- turn 9 [exploit] **executed**: gobuster status=error +facts=0 +opps=0
-- turn 10 [exploit] **proposed**: gobuster -> 10.0.0.139
-- turn 10 [exploit] **executed**: gobuster status=error +facts=0 +opps=0
-- turn 10 [exploit] **advance**: stagnation drained phase 'exploit'
-- turn 10 [done] **stop**: all permitted phases drained (model surfaced no new reachable action); 20 opportunity(ies) left unpursued
+- turn 3 [recon] **advance**: stagnation drained phase 'recon'
+- turn 4 [enumeration] **proposed**: service_scan -> 10.0.0.139
+- turn 4 [enumeration] **executed**: service_scan status=ok +facts=0 +opps=0
+- turn 5 [enumeration] **proposed**: smb_enum -> 10.0.0.139
+- turn 5 [enumeration] **executed**: smb_enum status=ok +facts=0 +opps=0
+- turn 5 [enumeration] **advance**: stagnation drained phase 'enumeration'
+- turn 6 [exploit] **proposed**: wapiti -> 10.0.0.139
+- turn 6 [exploit] **executed**: wapiti status=ok +facts=4 +opps=0
+- turn 7 [exploit] **proposed**: wapiti -> 10.0.0.139
+- turn 7 [exploit] **executed**: wapiti status=ok +facts=0 +opps=0
+- turn 8 [exploit] **proposed**: wapiti -> 10.0.0.139
+- turn 8 [exploit] **executed**: wapiti status=ok +facts=0 +opps=0
+- turn 8 [exploit] **advance**: stagnation drained phase 'exploit'
+- turn 8 [done] **stop**: all permitted phases drained (model surfaced no new reachable action); 29 opportunity(ies) left unpursued
 
 ---
 _Generated by the CAPIS reporting component._
 
 ## LLM analysis of findings
 
-## Findings analysis
+## Attack-surface summary
 
-### Attack-surface summary
+The scan identified one host, **10.0.0.139**, with five TCP services: HTTP (80), Microsoft RPC (135), NetBIOS session service (139), SMB (445), and VNC (5900). The results establish that these services were detected from the scan vantage point; they do not establish who else can reach them or whether access controls are effective.
 
-One host was identified: **10.0.0.139** (no hostname recorded). The collected data shows five reachable TCP services: HTTP on **80/tcp**, Windows RPC on **135/tcp**, NetBIOS session service on **139/tcp**, SMB on **445/tcp**, and an unidentified service on **100/tcp**.
+No hostname, product versions, operating-system fingerprint, or authentication details were collected. Treat the protocol-specific risks below as items to verify, not confirmed weaknesses.
 
-The only application fingerprint is an HTTP 200 response with the title **“OWASP Juice Shop.”** No service versions, authentication behavior, SMB configuration, or vulnerability verification results were provided. Accordingly, the observations below describe exposure and recommended checks—not confirmed vulnerabilities.
+## Service observations and recommended checks
 
-### Service observations and recommended checks
+- **10.0.0.139:80/tcp — HTTP**
+  - **Observed:** Wapiti reported that the site does not set a Content Security Policy and does not redirect HTTP requests to HTTPS. Requests are therefore served in clear text, according to the finding.
+  - **Security relevance:** Clear-text transport can expose traffic to interception or modification on paths where an attacker can observe the connection. The missing CSP is a defense-in-depth gap; by itself, it does not demonstrate a cross-site scripting vulnerability.
+  - **Next check:** Review the HTTP response headers and representative page content, and verify whether a corresponding HTTPS service is available and whether the application redirects to it. Check whether sensitive pages or data are served over HTTP. The collected data does not identify the web server or application version.
 
-| Endpoint | Observations | Recommended non-intrusive verification |
-|---|---|---|
-| **10.0.0.139:80/tcp — HTTP** | The service returned status 200 and the title “OWASP Juice Shop.” This identifies the page title, but does not establish the application version, deployment purpose, or whether authentication is required. Traffic on this endpoint is HTTP, so it is not encrypted in transit unless the application redirects or otherwise directs users to HTTPS. | Record the response headers and redirect behavior; check whether HTTPS is offered and whether HTTP redirects to it. Review the publicly served pages and application-provided version information, if available, without submitting state-changing requests. Confirm the intended exposure and authentication boundaries with the application owner. |
-| **10.0.0.139:135/tcp — Microsoft Windows RPC** | Windows RPC is exposed. No Windows version, RPC interface inventory, or access-control details were collected, so the sensitivity of the exposed interfaces cannot be determined. | Perform a read-only RPC endpoint/interface inventory from the authorized assessment vantage point and document which interfaces are reachable. Confirm whether RPC exposure is required for the host’s role and restricted to intended networks. |
-| **10.0.0.139:139/tcp — Microsoft Windows NetBIOS session service** | NetBIOS session service is exposed. The data does not establish whether name information or session access is available, nor whether this service is needed. | Check for disclosed NetBIOS name/workgroup information and whether session or share enumeration is permitted without credentials. Confirm whether port 139 is necessary and appropriately limited to trusted network segments. |
-| **10.0.0.139:445/tcp — SMB (Microsoft-DS)** | SMB is exposed. No SMB version/dialect, signing or encryption settings, share permissions, or authentication behavior were provided. Therefore, no conclusion about weak or anonymous access is supported by the collected facts. | Identify supported SMB dialects and relevant security settings, including signing and encryption where applicable. Check whether unauthenticated share listing or access is allowed, and review share names and permissions using approved read-only methods. Verify that SMB exposure is restricted to intended networks. |
-| **10.0.0.139:100/tcp — service label “newacct”** | The service name is the only identification provided; no protocol, banner, product, version, or authentication details were collected. The label alone is insufficient to identify the running service or assess its risk. | Identify the protocol and service using a low-impact banner or service-fingerprint check, then record the product/version and whether authentication is required. Avoid treating the port label as confirmation of the application. |
+- **10.0.0.139:135/tcp — Microsoft Windows RPC**
+  - **Observed:** The service is identified as Microsoft Windows RPC; no version, exposed interfaces, or access-control details were collected.
+  - **Security relevance:** RPC can expose remotely callable interfaces. Whether that creates material risk depends on the interfaces and network restrictions in place; no specific vulnerable interface or version is established here.
+  - **Next check:** Perform authorized, non-invasive RPC endpoint/interface enumeration and record the results. Confirm which networks are permitted to reach the service.
 
-### Overall assessment
+- **10.0.0.139:139/tcp — Microsoft Windows NetBIOS session service**
+  - **Observed:** NetBIOS session service was detected. No NetBIOS name, session details, or authentication behavior were provided.
+  - **Security relevance:** Depending on configuration, this service may disclose host or session information and may support legacy file-sharing access. The available facts do not show that information disclosure or weak authentication is present.
+  - **Next check:** Collect the host’s NetBIOS name and available session-level metadata using non-invasive enumeration. Confirm whether the service is required and appropriately restricted.
 
-The host presents both a web application and several Windows-related network services. The web title is suggestive of OWASP Juice Shop, but the collected fingerprint alone does not establish its version or configuration. The most important information gaps are the service/version identification, authentication and access-control behavior, and whether these services are intentionally reachable from the assessment network. No specific vulnerability or weak-authentication condition is confirmed by the supplied data.
+- **10.0.0.139:445/tcp — SMB (Microsoft-DS)**
+  - **Observed:** SMB was detected, but no dialect, server version, signing status, shares, or authentication configuration was collected.
+  - **Security relevance:** SMB exposure warrants review of protocol and access-control settings. Guest or anonymous access, weak authentication, legacy dialects, or permissive shares are possible concerns to verify—not findings supported by this data.
+  - **Next check:** Use read-only SMB negotiation and configuration checks to identify supported dialects and signing requirements. Where authorized, check for anonymous/guest access and enumerate share names without altering data; verify network restrictions and patch/version status.
+
+- **10.0.0.139:5900/tcp — VNC**
+  - **Observed:** VNC was identified, with no product/version, encryption mode, authentication method, or access-control information.
+  - **Security relevance:** Depending on configuration, VNC may expose remote desktop access, and some deployments may provide limited transport protection or weak authentication. Neither condition is confirmed by the collected facts.
+  - **Next check:** Identify the VNC protocol version and advertised security/authentication options using a non-invasive check. Confirm whether transport protection is enabled, whether access is restricted to approved networks, and whether the service is required. Do not attempt credential guessing.
+
+## Data limitations
+
+The collection is a service inventory plus two low-severity HTTP configuration findings. It does not establish exploitable vulnerabilities, successful authentication, exposed data, or software versions. Follow-up should prioritize confirming service necessity and network reachability, then gathering the configuration details listed above.

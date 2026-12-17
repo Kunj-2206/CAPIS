@@ -30,10 +30,13 @@ one thing that must never slip — running a tool against a host that was not au
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -149,7 +152,30 @@ class ScannerExecutor(Executor):
         if proc.returncode != 0:
             tail = (proc.stderr or "").strip().splitlines()[-1:] or ["(no stderr)"]
             raise ScannerError(f"{backend.binary} exited {proc.returncode}: {tail[0]}")
-        return proc.stdout
+        return self._finalize_payload(proc.stdout)
+
+    # ---- report-file capture (for tools that write JSON to a file, e.g. wapiti) ----
+
+    def _finalize_payload(self, fallback: str) -> str:
+        """If this action used {report_json}, the tool wrote its report to that temp file rather
+        than stdout — read it back as the payload and delete it. Otherwise return stdout."""
+        path = getattr(self, "_pending_report", None)
+        if not path:
+            return fallback
+        self._pending_report = None
+        content = fallback
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    content = fh.read()
+        except OSError:
+            content = fallback
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return content
 
     # ---- argument handling ----
 
@@ -157,6 +183,7 @@ class ScannerExecutor(Executor):
                     verified_target: str) -> list[str]:
         """Substitute validated argument values into the artifact's fixed argv template.
         Only whole-token ``{name}`` placeholders are filled; every other token is literal."""
+        self._pending_report = None                      # reset per build; set if {report_json} seen
         out: list[str] = []
         for token in backend.argv_template:
             m = _PLACEHOLDER.match(token)
@@ -170,11 +197,25 @@ class ScannerExecutor(Executor):
                 port = getattr(action, "port", None) or action.arguments.get("port")
                 out.append(f"http://{verified_target}" + (f":{port}" if port else ""))
                 continue
+            if name == "target_fuzz":
+                # DERIVED: {target_url}/FUZZ for ffuf — FUZZ (the wordlist substitution point)
+                # stays on the scope-validated host, so fuzzing cannot leave scope.
+                port = getattr(action, "port", None) or action.arguments.get("port")
+                base = f"http://{verified_target}" + (f":{port}" if port else "")
+                out.append(base + "/FUZZ")
+                continue
             if name == "wordlist":
                 # DERIVED: CAPIS's packaged web-content wordlist (ships with the catalog), so a
                 # content-discovery tool works without the operator supplying a path. Absolute,
                 # so it resolves regardless of the executor's working directory.
                 out.append(str(_WORDLIST_PATH))
+                continue
+            if name == "report_json":
+                # DERIVED: a unique temp file for a tool that writes its report to a path (wapiti).
+                # The executor reads this file back as the payload after the run and deletes it.
+                path = os.path.join(tempfile.gettempdir(), f"capis_report_{uuid.uuid4().hex}.json")
+                self._pending_report = path
+                out.append(path)
                 continue
             spec = backend.arguments.get(name)
             if spec is None:                             # artifact validation forbids this
