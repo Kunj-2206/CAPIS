@@ -1,11 +1,22 @@
 tool_id: smb_enum
 risk_class: enumeration
+best_for: >
+  SMB dialect, signing posture and OS discovery — the safe first SMB look
 description: >
   SMB enumeration against a discovered SMB/microsoft-ds service, via nmap's SAFE SMB
   discovery scripts. Reports OS/computer/domain, supported SMB dialects, and signing
   policy. This is a real subprocess tool (nmap), not an exploit: the script set is
   fixed to the non-intrusive, non-destructive discovery scripts and cannot be widened
   by the model. Intrusive/auth/brute SMB scripts are deliberately excluded.
+profile:
+  use_when: >
+    SMB (445) is open and you want the safe first look
+  how: >
+    nmap smb-os-discovery/protocols/security-mode scripts; enumeration
+  strengths: >
+    OS, dialects and signing posture without touching shares
+  limits: >
+    does not list shares/users — use smb_shares for that
 requires: ["service"]
 produces: ["host", "service", "finding"]
 backend:
@@ -14,6 +25,7 @@ backend:
   # FIXED command. The model fills only {target}; the script set, the port (445) and the
   # safe flags are baked in by the artifact author and are NOT model-controllable.
   argv_template:
+    - "-sT"
     - "--script"
     - "smb-os-discovery,smb-protocols,smb-security-mode,smb2-security-mode,smb2-capabilities"
     - "-p"
@@ -24,7 +36,7 @@ backend:
     - "{target}"
   arguments:
     target: {type: target, required: true}
-  output_parser: nmap_xml
+  output_parser: nmap_scripts
   timeout_s: 300
 guidance: |
   Use after a host is known to expose SMB (port 445 / microsoft-ds). Safe discovery only:

@@ -49,7 +49,18 @@ _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 # ffuf — the FUZZ keyword stays on the scope-validated host, so fuzzing can't leave scope.
 # {report_json} is a unique temp file for tools that write their report to a file (e.g. wapiti);
 # the executor substitutes the path, then reads the file back as the payload after the run.
-_DERIVED_PLACEHOLDERS = {"target_url", "wordlist", "target_fuzz", "report_json"}
+# {target_root} is http://<verified-host>[:port]/ (the base URL, no FUZZ) for Host-header vhost
+# fuzzing; {vhost_header} is the literal "Host: FUZZ.<domain>" header built from the HOSTNAME target
+# so ffuf fuzzes the subdomain in the Host header (the IppSec vhost pattern). {userlist} is the
+# username wordlist (CAPIS_USERLIST, falling back to the packaged list) for the dynamic login_fuzz
+# probe. The executor derives all of these; the model never supplies them.
+# {http_host_header} is the literal "Host: <hostname>" header built from the target. Web tools
+# connect to the scope-verified IP but send the hostname in the Host header, so a name-based vhost
+# (e.g. an IIS site that 302-redirects bare-IP requests to its canonical hostname) serves its REAL
+# content instead of a redirect — without which ffuf/gobuster see only identical redirects and find
+# nothing. (When the target is already an IP it is a harmless no-op.)
+_DERIVED_PLACEHOLDERS = {"target_url", "wordlist", "target_fuzz", "report_json", "vhost_wordlist",
+                         "target_root", "vhost_header", "http_host_header", "userlist"}
 # the only argument types the executor knows how to validate/sanitise
 _ARG_TYPES = {"target", "port_spec", "hostname", "string_safe"}
 
@@ -131,6 +142,8 @@ class ToolDefinition(BaseModel):
     produces: list[str] = Field(default_factory=list)    # postcondition fact kinds
     backend: Backend
     guidance: str = ""                                    # SKILL text shown to the model
+    best_for: str = ""                                    # one-line "when it shines"; shown to model
+    profile: dict = Field(default_factory=dict)           # detailed card: use_when/how/strengths/limits
 
     @field_validator("requires", "produces")
     @classmethod

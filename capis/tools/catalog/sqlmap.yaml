@@ -1,0 +1,45 @@
+tool_id: sqlmap
+risk_class: exploit
+best_for: >
+  confirming and characterising SQL injection in a specific parameter or form
+description: >
+  SQL injection testing (sqlmap) against a discovered HTTP/HTTPS service. It crawls the app and
+  its forms, then sends SQL-injection probes to candidate parameters, reporting any injectable
+  parameter and the detected back-end DBMS as findings. Exploit-class: it actively injects, so
+  it is approval-gated and operator-run via the exploit executor. Runs in --batch
+  (non-interactive) at a conservative level/risk; widen those in your executor if needed.
+profile:
+  use_when: >
+    a parameter or form is suspected of SQL injection and you want to confirm/exploit it
+  how: >
+    injects SQL payloads (boolean/time/error/union) and can dump data; exploit-class
+  strengths: >
+    definitive SQLi confirmation and DBMS fingerprint/extraction
+  limits: >
+    SQLi only; slow; best aimed at a specific endpoint with a parameter
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: sqlmap
+  # {target_url} is built from the scope-validated target (+ port). --batch = non-interactive;
+  # --crawl/--forms discover candidate parameters from the base URL; --disable-coloring keeps
+  # stdout clean for the parser.
+  argv_template:
+    - "-u"
+    - "{target_url}"
+    - "--batch"
+    - "--crawl=2"
+    - "--forms"
+    - "--level=1"
+    - "--risk=1"
+    - "--disable-coloring"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: sqlmap_text
+  timeout_s: 3600
+guidance: |
+  Use in the exploit phase against a discovered HTTP/HTTPS web service to test for SQL injection
+  (e.g. OWASP Juice Shop). Requires a discovered service and human approval. Target the host:port
+  of the web service (the executor builds the URL). Injectable parameters and the detected DBMS
+  become findings; an injectable parameter is high severity.

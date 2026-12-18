@@ -1,0 +1,45 @@
+tool_id: web_content
+risk_class: enumeration
+best_for: >
+  quick built-in path discovery (nmap http-enum) when you just want common files/dirs
+description: >
+  Web content / endpoint discovery on a known-open HTTP service, using nmap's http-enum NSE
+  script (plus http-title/http-headers for context). It probes for common paths — admin panels,
+  API roots, backups, well-known files — and reports each discovered path as a finding. This is
+  enumeration: it maps the application's surface (e.g. /rest, /ftp, /administration on a web app)
+  so later phases know where to look. It reads what the server returns; it sends no attack
+  payloads. The script set is fixed by the artifact author and is not model-controllable.
+profile:
+  use_when: >
+    you want a quick built-in check for common files/dirs without a big wordlist
+  how: >
+    nmap http-enum NSE scripts over the port; enumeration
+  strengths: >
+    no extra wordlist/binary, quick
+  limits: >
+    small built-in list — ffuf/gobuster/katana go much deeper
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: nmap
+  argv_template:
+    - "-sT"
+    - "-Pn"
+    - "-T4"
+    - "-p"
+    - "{ports}"
+    - "--script"
+    - "http-enum,http-title,http-headers"
+    - "-oX"
+    - "-"
+    - "{target}"
+  arguments:
+    target: {type: target, required: true}
+    ports: {type: port_spec, required: true}
+  output_parser: nmap_scripts
+  timeout_s: 600
+guidance: |
+  Use after a web/HTTP service is known open, to discover its paths and endpoints before any
+  web exploitation. ports: the specific HTTP port (e.g. 80, 8080). Each discovered path becomes
+  its own finding. Non-intrusive content discovery only.

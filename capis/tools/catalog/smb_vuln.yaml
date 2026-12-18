@@ -1,0 +1,46 @@
+tool_id: smb_vuln
+risk_class: exploit
+best_for: >
+  checking SMB for EternalBlue-class (ms17-010) vulnerability — detection only
+description: >
+  SMB vulnerability check on a known-open SMB service, using nmap's SAFE smb-vuln DETECTION
+  scripts (smb-vuln-ms17-010 / EternalBlue, and double-pulsar backdoor detection). It sends
+  crafted SMB requests to determine whether the host is vulnerable and reports the result as a
+  finding. Exploit-class (it actively probes for an exploitable condition), so approval-gated and
+  operator-run via the exploit executor. Only NON-DESTRUCTIVE detection scripts are used — the
+  crash-prone checks (e.g. ms06/ms08 DoS-style) are deliberately excluded.
+profile:
+  use_when: >
+    SMB is open and you want to check for EternalBlue-class flaws
+  how: >
+    nmap smb-vuln-ms17-010 + double-pulsar detection scripts; exploit-class, detection only
+  strengths: >
+    high-signal check for a critical, well-known SMB RCE
+  limits: >
+    detection only (does not exploit); only the safe non-destructive checks are used
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: nmap
+  argv_template:
+    - "-sT"
+    - "-Pn"
+    - "-T4"
+    - "-p"
+    - "{ports}"
+    - "--script"
+    - "smb-vuln-ms17-010,smb-double-pulsar-backdoor"
+    - "-oX"
+    - "-"
+    - "{target}"
+  arguments:
+    target: {type: target, required: true}
+    ports: {type: port_spec, required: true}
+  output_parser: nmap_scripts
+  timeout_s: 600
+guidance: |
+  Use in the exploit phase to check an open SMB service (445) for EternalBlue-class
+  vulnerability. Requires a discovered service and human approval. ports: the SMB port (445). A
+  'VULNERABLE' result is recorded as a high-severity finding. Detection only — it does not
+  exploit the vulnerability.

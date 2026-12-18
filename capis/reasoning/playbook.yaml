@@ -1,0 +1,69 @@
+# CAPIS engagement PLAYBOOK — the strategy the model is given in every prompt.
+#
+# This is DATA, not code: edit it freely to change how the engagement is run. Each turn the model
+# is shown the rows that match the CURRENTLY discovered services, with the ordered tool chain for
+# the current phase, and it picks the next tool it has not already run. The model still decides —
+# this just sequences the options so it covers the surface instead of looping on one tool.
+#
+# To add a tool: put its tool_id into the right chain below (and make sure a catalog artifact of
+# that name exists). To change strategy: reorder, add, or remove tool_ids.
+version: 1
+
+# ---- recon: find live hosts and their open ports/services ----
+recon:
+  - Scan each SPECIFIC in-scope host once with tcp_scan (common ports). At most one wider sweep per host.
+  - Do not re-scan a host you already scanned, and do not sweep a whole subnet/CIDR unless no specific host is known.
+
+# ---- how a discovered service maps to a playbook category ----
+# matched against the service name/product first (substring, case-insensitive), then by port.
+service_categories:
+  http:
+    names: [http, https, "juice shop", nginx, apache, iis, express, node, tomcat, werkzeug, caddy]
+    ports: [80, 443, 3000, 5000, 8000, 8080, 8081, 8443, 8888, 55000]
+  smb:
+    names: ["microsoft-ds", "netbios-ssn", smb, samba]
+    ports: [139, 445]
+  rpc:
+    names: [msrpc, "windows rpc", rpcbind]
+    ports: [135, 111]
+  vnc:
+    names: [vnc, realvnc, tightvnc]
+    ports: [5900, 5901, 5902]
+  ldap:
+    names: [ldap]
+    ports: [389, 636]
+
+# ---- per category, the ordered tool chain for each phase ----
+chains:
+  http:
+    # Discovery first: fingerprint -> find virtual hosts -> find pages/content (quick, then deep,
+    # then crawl) -> only then hidden parameters. httpx is intentionally omitted from the default
+    # chain: on Windows the installed `httpx` is usually the Python HTTP library (a different tool)
+    # that errors here, wasting a step; re-add it only where ProjectDiscovery httpx is on PATH.
+    enumeration: [service_scan, http_enum, vhost_fuzz, web_content, ffuf, gobuster, katana, arjun]
+    exploit: [nuclei, nikto, dalfox, sqlmap, wapiti, login_fuzz, zap_active]
+  smb:
+    enumeration: [smb_enum, smb_shares]
+    exploit: [smb_vuln]
+  rpc:
+    enumeration: [service_scan]
+    exploit: []
+  vnc:
+    enumeration: [vnc_info]
+    exploit: []
+  ldap:
+    enumeration: [ldap_enum]
+    exploit: []
+  default:
+    enumeration: [service_scan]
+    exploit: []
+
+# ---- rules shown with every playbook ----
+rules:
+  - For each discovered service, run the tools in its chain for the current phase, in the order listed.
+  - Run each tool once. If it errors or adds no new facts, move to the NEXT tool — never re-run it.
+  - For web tools (ffuf, gobuster, katana, vhost_fuzz, http_enum), TARGET THE HOSTNAME (e.g. darkness.htb), not the bare IP. A name-based IIS/vhost site 302-redirects bare-IP requests to its hostname, so an IP-targeted scan sees only identical redirects and finds nothing; targeting the hostname makes the server serve its real content.
+  - On a web service, DISCOVER FIRST: find virtual hosts (vhost_fuzz) and pages (web_content, ffuf, gobuster, katana) before parameter discovery or any injection/login testing.
+  - If vhost_fuzz finds a virtual host, treat it as a new web surface: re-target the web tools at that hostname.
+  - Web/HTTP exploit tools apply only to a discovered web (http/https) service.
+  - When every tool in every discovered service's chain has run, declare the phase drained.

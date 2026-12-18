@@ -1,17 +1,29 @@
 tool_id: vnc_info
 risk_class: enumeration
+best_for: >
+  reading a VNC service's advertised auth/security types — spots no-auth/weak VNC
 description: >
   VNC service enumeration on a known-open VNC port, using nmap's vnc-info NSE script. It reads
   the protocol version and the security/authentication types the server ADVERTISES before any
   login — answering "is this VNC open, and does it require authentication or offer a weak/none
   mode?". This is an observation of what the service discloses; it sends no login attempts and
   does not try to bypass authentication. The script set is fixed by the artifact author.
+profile:
+  use_when: >
+    VNC (5900) is open and you want its auth posture
+  how: >
+    nmap vnc-info reads the advertised protocol/security types; enumeration
+  strengths: >
+    instantly flags no-auth or weak-auth VNC — a high-value finding
+  limits: >
+    reads advertised config only; does not attempt a login
 requires: ["service"]
 produces: ["service", "finding"]
 backend:
   kind: subprocess
   binary: nmap
   argv_template:
+    - "-sT"
     - "-Pn"
     - "-T4"
     - "-p"

@@ -1,6 +1,17 @@
 tool_id: service_scan
 risk_class: enumeration
+best_for: >
+  version detection across the discovered open ports
 description: Service/version detection on known-open ports.
+profile:
+  use_when: >
+    you want version detection across the discovered open ports
+  how: >
+    nmap -sV version probes; enumeration
+  strengths: >
+    identifies product/version to drive the right follow-up tools
+  limits: >
+    generic — purpose-built enum tools go deeper per service
 requires: ["service"]              # needs an existing service to enumerate
 produces: ["service", "finding"]   # enriches services; may record a behavioural finding
 backend:
@@ -9,7 +20,7 @@ backend:
   # -T4 (was missing) + perf caps so version detection on a filtered host doesn't drag:
   #   --max-retries 2, --host-timeout 120s as in tcp_scan; --version-intensity 5 sends fewer
   #   version probes than the default 7 (faster, still accurate on common services).
-  argv_template: ["-sV", "-Pn", "-T4", "--max-retries", "2", "--host-timeout", "120s",
+  argv_template: ["-sT", "-sV", "-Pn", "-T4", "--max-retries", "2", "--host-timeout", "120s",
                   "--version-intensity", "5", "-p", "{ports}", "-oX", "-", "{target}"]
   arguments:
     target: {type: target, required: true}

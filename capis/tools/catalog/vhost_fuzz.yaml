@@ -1,0 +1,64 @@
+tool_id: vhost_fuzz
+risk_class: enumeration
+best_for: >
+  discovering virtual hosts / subdomains served by the same web server (e.g. admin.darkness.htb)
+  by fuzzing the HTTP Host header with ffuf — the surface path brute-forcing cannot reach
+description: >
+  ffuf Host-header fuzzing against the target's web server: it requests the SAME base URL
+  (http://<ip>/) over and over, each time with a different "Host: <word>.<domain>" header, and
+  flags the words whose response differs from the default host's (a real virtual host). On
+  HTB-style boxes the actual application frequently lives on a vhost (admin./dev./internal.) that
+  path discovery never sees. This is the IppSec pattern:
+  `ffuf -u http://<ip>/ -H 'Host: FUZZ.<domain>' -w <subdomains> -ac`. ffuf's auto-calibration
+  (-ac) learns the default-host response and filters it, so only genuine vhosts survive.
+  Read-only enumeration: ordinary GETs with varied Host headers, no exploit payloads.
+profile:
+  use_when: >
+    a web server is up on a host that has a domain name (a vhost like darkness.htb), to find other
+    virtual hosts (admin./dev./internal.) on the same IP
+  how: >
+    ffuf -u http://<ip>/ -H 'Host: FUZZ.<domain>' -w <subdomains> -ac ; Host-header fuzzing; enumeration
+  strengths: >
+    finds vhosts that directory brute-forcing cannot; auto-calibration filters the default page;
+    the usual way into HTB AD/web boxes
+  limits: >
+    target must be the DOMAIN (not the bare IP) so names form correctly; needs a subdomain wordlist
+    (now subdomains-top1million-5000; override with CAPIS_VHOST_WORDLIST for a bigger list);
+    only as good as that list
+requires: ["service"]
+produces: ["service", "finding"]
+backend:
+  kind: subprocess
+  binary: ffuf
+  # Target the HOSTNAME (e.g. darkness.htb): the executor derives {target_root} = http://<verified
+  # IP>[:port]/ (the request actually reaches the box by IP) and {vhost_header} = "Host: FUZZ.
+  # <domain>" (the subdomain is fuzzed in the Host header). {vhost_wordlist} is the packaged
+  # subdomain list (CAPIS_VHOST_WORDLIST overrides). -ac auto-calibrate (filters the default-host
+  # response); -of json -o {report_json} writes the full results doc to a temp file the executor
+  # reads back (0 matches is explicit, not an ambiguous empty stdout). -t threads, -maxtime bounds it.
+  argv_template:
+    - "-u"
+    - "{target_root}"
+    - "-H"
+    - "{vhost_header}"
+    - "-w"
+    - "{vhost_wordlist}"
+    - "-ac"
+    - "-of"
+    - "json"
+    - "-o"
+    - "{report_json}"
+    - "-t"
+    - "50"
+    - "-maxtime"
+    - "180"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: ffuf_vhost
+  timeout_s: 300
+guidance: |
+  Use when a web service is up on a host that has a hostname (a vhost). TARGET THE HOSTNAME (e.g.
+  darkness.htb), not the bare IP, so the Host header forms admin.darkness.htb etc. (the request
+  still reaches the box by its verified IP). Each discovered vhost becomes a finding; add it to
+  your hosts file and re-target web tools at it. Requires the 'ffuf' binary; override the subdomain
+  list with CAPIS_VHOST_WORDLIST=<path> (e.g. a SecLists subdomains-top1million-110000.txt).

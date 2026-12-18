@@ -1,5 +1,7 @@
 tool_id: zap_baseline
 risk_class: enumeration
+best_for: >
+  fast passive pass over a web app with no attack payloads; safe first look
 description: >
   OWASP ZAP baseline scan (spider + PASSIVE analysis) against a known-open HTTP service.
   It crawls the app and reports passively-observed issues — missing security headers, cookie

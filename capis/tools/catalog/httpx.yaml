@@ -1,10 +1,21 @@
 tool_id: httpx
 risk_class: enumeration
+best_for: >
+  fast fingerprint of status/title/server/tech stack in one probe
 description: >
   Fast HTTP prober (ProjectDiscovery httpx) against a known-open HTTP service. In one request it
   records the status code, page title, web-server banner, and wappalyzer-detected technology
   stack as a fingerprint finding. Enumeration: a single probe, no attack payloads. Complements
   nmap's http_enum with richer, faster tech detection.
+profile:
+  use_when: >
+    you want a fast one-shot fingerprint of an HTTP service
+  how: >
+    single probe returning status/title/server/tech stack; enumeration
+  strengths: >
+    fast, rich tech detection, JSON output
+  limits: >
+    fingerprint only — no content discovery or vuln testing
 requires: ["service"]
 produces: ["finding"]
 backend:

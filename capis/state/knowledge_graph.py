@@ -33,6 +33,7 @@ from enum import Enum
 from typing import Optional
 
 from capis.state.graph_backend import GraphBackend, InMemoryGraphBackend
+from capis.state.naming import humanize_label, slugify
 
 
 class KnowledgeGraphError(ValueError):
@@ -116,6 +117,7 @@ class Finding:
     vuln_class: str
     detail: Optional[str] = None
     severity: Optional[str] = None
+    title: Optional[str] = None        # human-readable name derived from the tool's own label
 
 
 # ---- id helpers (deterministic -> idempotency) --------------------------
@@ -140,9 +142,25 @@ def _access_id(ip: str, level: str, via_identity: Optional[str]) -> str:
     return f"access:{ip}:{level}:{via_identity or '-'}"
 
 
+def _finding_locator(subject_id: str) -> str:
+    """Turn a finding's subject node id into a readable, port-organised locator:
+    ``service:<ip>:<port>/<proto>`` -> ``<ip>:<port>`` ; ``host:<ip>`` -> ``<ip>:host``.
+    So finding ids sort and group by host then port."""
+    if subject_id.startswith("service:"):
+        return subject_id[len("service:"):].split("/", 1)[0]      # <ip>:<port>
+    if subject_id.startswith("host:"):
+        return f"{subject_id[len('host:'):]}:host"
+    return subject_id.replace(":", "_")
+
+
 def _finding_id(subject_id: str, vuln_class: str, detail: Optional[str]) -> str:
-    h = hashlib.sha1(f"{subject_id}|{vuln_class}|{detail or ''}".encode()).hexdigest()[:10]
-    return f"finding:{h}"
+    """Readable id: ``finding:<ip>:<port>:<slug>:<4hex>`` (host-wide: ``<ip>:host:...``). The slug
+    comes from the finding class; the 4-hex suffix (of the detail) keeps distinct findings of the
+    same class on the same subject unique, while identical ones collapse (idempotent)."""
+    loc = _finding_locator(subject_id)
+    slug = slugify(vuln_class)
+    suffix = hashlib.sha1((detail or "").encode()).hexdigest()[:4]
+    return f"finding:{loc}:{slug}:{suffix}"
 
 
 # Field names a credential observation must never carry — a defensive guard so
@@ -222,19 +240,22 @@ class KnowledgeGraph:
         return delta
 
     def observe_finding(self, subject_id: str, *, vuln_class: str,
-                        detail: Optional[str] = None, severity: Optional[str] = None) -> int:
+                        detail: Optional[str] = None, severity: Optional[str] = None,
+                        title: Optional[str] = None) -> int:
         """Record a behavioural finding against a subject node (host or service).
 
         ``subject_id`` is a node id from this graph (``host_node_id(ip)`` or a
         Service's ``.id``). Behavioural classes only — observed weaknesses, not
-        signature/CVE matching.
+        signature/CVE matching. ``title`` is a human-readable name; when omitted it is derived
+        from ``vuln_class`` (presentation only — see state/naming.py).
         """
         if not self._g.has_node(subject_id):
             raise KnowledgeGraphError(f"finding subject not in graph: {subject_id!r}")
+        title = title or humanize_label(vuln_class)
         fid = _finding_id(subject_id, vuln_class, detail)
         delta = int(self._g.upsert_node(fid, NodeKind.FINDING.value,
                                         {"subject_id": subject_id, "vuln_class": vuln_class,
-                                         "detail": detail, "severity": severity}))
+                                         "title": title, "detail": detail, "severity": severity}))
         delta += int(self._g.upsert_edge(Rel.HAS_FINDING.value, subject_id, fid))
         return delta
 
@@ -312,7 +333,8 @@ class KnowledgeGraph:
             if subject_id is not None and a["subject_id"] != subject_id:
                 continue
             out.append(Finding(subject_id=a["subject_id"], vuln_class=a["vuln_class"],
-                               detail=a.get("detail"), severity=a.get("severity")))
+                               detail=a.get("detail"), severity=a.get("severity"),
+                               title=a.get("title")))
         return out
 
     # ---- relationship / reachability queries ----
@@ -387,3 +409,18 @@ class KnowledgeGraph:
             "findings": [f.__dict__ for f in self.findings()],
             "counts": self._g.counts(),
         }
+
+    def export_graph(self) -> dict:
+        """The ENTIRE graph as raw nodes + edges — every node (with all its attributes) and every
+        relationship, regardless of kind. This is the whole knowledge graph in a form that can be
+        fed to any LLM or reloaded into Neo4j, and it works on any GraphBackend (in-memory or
+        Neo4j) because it only uses the backend's own ``nodes()`` / ``edges()`` readers."""
+        nodes = [{"id": n["id"], "kind": n["kind"], **(n.get("attrs") or {})}
+                 for n in self._g.nodes()]
+        edges = []
+        for e in self._g.edges():
+            edge = {"rel": e.rel, "src": e.src, "dst": e.dst}
+            if getattr(e, "attrs", None):
+                edge["attrs"] = dict(e.attrs)
+            edges.append(edge)
+        return {"nodes": nodes, "edges": edges, "counts": self._g.counts()}

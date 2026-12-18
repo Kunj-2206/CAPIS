@@ -1,0 +1,48 @@
+tool_id: netexec_smb
+risk_class: enumeration
+best_for: >
+  unauthenticated SMB enumeration of a Windows/AD host — host info, signing, shares, users and
+  password policy via a null/guest session (the single highest-yield AD recon step)
+description: >
+  NetExec (nxc, the maintained CrackMapExec successor) against SMB with an anonymous/null session
+  (-u '' -p ''): it reports the host's OS, domain, SMB signing and SMBv1 status, lists shares and
+  their access, enumerates domain users, and reads the password policy — all without credentials
+  where the target allows it. This is READ-ONLY enumeration; it sends no exploit payloads. On a
+  locked-down host a null session returns little, which is itself a useful result. Credentialed
+  NetExec runs (authenticated share/secret access) belong to the operator-approved credential step.
+profile:
+  use_when: >
+    SMB (445) is open on a Windows or domain-controller host and you want users/shares/policy
+  how: >
+    nxc smb <target> -u '' -p '' --shares --users --pass-pol ; anonymous, read-only; enumeration
+  strengths: >
+    one command yields host/domain info, signing posture, shares, domain users and password policy;
+    the richest unauthenticated AD recon, and it runs on Windows (pip install netexec)
+  limits: >
+    a hardened host denies null sessions and returns little; deeper access needs credentials
+requires: ["service"]
+produces: ["identity", "service", "finding"]
+backend:
+  kind: subprocess
+  binary: nxc
+  # FIXED. Anonymous session (-u '' -p ''); the model fills only {target}. Empty-string tokens are
+  # literal argv entries (shell=False), not placeholders.
+  argv_template:
+    - "smb"
+    - "{target}"
+    - "-u"
+    - ""
+    - "-p"
+    - ""
+    - "--shares"
+    - "--users"
+    - "--pass-pol"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: netexec_smb
+  timeout_s: 300
+guidance: |
+  Use when SMB (445) is open, especially on a domain controller. Needs no credentials. Produces
+  domain user IDENTITIES (feedstock for the exploit phase: AS-REP roasting / password spray), share
+  and policy FINDINGS, and host info. If the null session is refused you still learn signing/SMBv1
+  posture. Requires the 'nxc' binary (pip install netexec) on the executor host.

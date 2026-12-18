@@ -1,5 +1,7 @@
 tool_id: zap_active
 risk_class: exploit
+best_for: >
+  crawl-then-attack coverage of a whole app incl. a JS SPA; reaches far beyond the root URL
 description: >
   OWASP ZAP full active scan against a discovered HTTP/HTTPS service. It spiders the application
   (and AJAX-spiders it) to enumerate URLs, then runs ZAP's ACTIVE scanner, which sends attack

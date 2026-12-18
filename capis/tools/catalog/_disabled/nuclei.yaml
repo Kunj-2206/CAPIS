@@ -1,5 +1,7 @@
 tool_id: nuclei
 risk_class: exploit
+best_for: >
+  known-CVE / exposure / misconfiguration checks on web servers via templates; fast broad coverage, weak on custom app logic
 description: >
   Active web vulnerability scan (ProjectDiscovery Nuclei) against a discovered HTTP/HTTPS
   service. Sends template-based probes to the web application and reports matches as findings
@@ -7,6 +9,15 @@ description: >
   approval-gated — a human approves before it runs. Propose it in the exploit phase against a
   discovered web/HTTP service (e.g. an app on port 80/443/8080/8443). Note: findings are
   template (signature) matches, attributed to nuclei.
+profile:
+  use_when: >
+    a web/HTTP service is up and you want fast, broad known-vulnerability coverage
+  how: >
+    sends template (signature) probes; exploit-class, needs human approval + the nuclei binary
+  strengths: >
+    huge community template library, fast, low false positives
+  limits: >
+    signature-based — misses custom application-logic flaws (IDOR, auth bypass, business logic)
 requires: ["service"]
 produces: ["finding"]
 backend:

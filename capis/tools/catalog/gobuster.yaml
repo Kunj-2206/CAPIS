@@ -1,5 +1,7 @@
 tool_id: gobuster
 risk_class: enumeration
+best_for: >
+  path brute-forcing on a classic server with distinct 404s; weak on SPAs that 200 everything
 description: >
   Web content/endpoint discovery (gobuster dir) against a known-open HTTP service. It brute-forces
   paths from a wordlist and reports every path that exists (with its HTTP status) as a finding —
@@ -7,6 +9,15 @@ description: >
   built-in list. It is enumeration (it discovers surface; it sends no attack payloads), but NOISIER
   than http-enum: a wordlist run makes many requests. The wordlist ships with CAPIS; the model
   cannot choose an arbitrary one.
+profile:
+  use_when: >
+    a classic server with real 404s and you want fast path brute-forcing
+  how: >
+    requests wordlist paths and reports hits; enumeration
+  strengths: >
+    fast, simple directory/file discovery
+  limits: >
+    breaks or goes noisy on SPAs that answer 200 for every path — prefer ffuf/katana there
 requires: ["service"]
 produces: ["finding"]
 backend:
@@ -14,14 +25,24 @@ backend:
   binary: gobuster
   # {target_url} is built from the scope-validated target (+ port); {wordlist} resolves to CAPIS's
   # packaged web-content wordlist. -q quiet (suppresses the banner); gobuster's progress goes to
-  # stderr so it never pollutes the stdout we parse — no -z needed. --no-error hide request errors,
-  # -k skip TLS verify (for https), -t 50 threads.
+  # stderr so it never pollutes the stdout we parse. --no-error hide request errors, -k skip TLS
+  # verify, -t 50 threads. gobuster's default negative status is 404 (the "Negative Status codes"
+  # banner), which is exactly what a classic server like IIS returns for missing paths.
+  # NOTE: no --wildcard flag. Newer gobuster (3.5+) removed it ("flag provided but not defined:
+  # -wildcard"), so passing it hard-errors the whole run. For a true single-page app that 200s
+  # every path, gobuster still aborts with "the server returns a status code that matches ..." —
+  # use ffuf (-ac auto-calibration) there instead. On ordinary servers the gobuster_text parser
+  # drops the dominant catch-all baseline (status+size), keeping only genuinely distinct paths.
   argv_template:
     - "dir"
     - "-u"
     - "{target_url}"
+    - "-H"
+    - "{http_host_header}"
     - "-w"
     - "{wordlist}"
+    - "-x"
+    - "aspx,asp,php,txt,bak,config,zip"
     - "-q"
     - "--no-error"
     - "-k"

@@ -1,0 +1,37 @@
+tool_id: rpcclient_enum
+risk_class: enumeration
+best_for: >
+  null-session MS-RPC enumeration of domain users, groups and password policy on a Windows host
+description: >
+  rpcclient with a null session (-U "" -N) runs read-only MS-RPC queries — enumdomusers,
+  enumdomgroups, querydominfo and getdompwinfo — to list domain users and groups and read domain
+  and password-policy info without credentials. It sends no exploit payloads; it reads what the RPC
+  interface exposes to an anonymous bind. The command set is fixed by the artifact author.
+profile:
+  use_when: >
+    MS-RPC (135)/SMB (445) is open and you want domain users/groups + password policy via RPC
+  how: >
+    rpcclient -U '' -N <target> -c 'enumdomusers;enumdomgroups;querydominfo;getdompwinfo' ; enumeration
+  strengths: >
+    reliable domain user/group enumeration when anonymous RPC is allowed; complements SMB/LDAP enum
+  limits: >
+    Linux-native (samba rpcclient); nothing if anonymous RPC binds are restricted
+requires: ["service"]
+produces: ["identity", "finding"]
+backend:
+  kind: subprocess
+  binary: rpcclient
+  argv_template:
+    - "-U"
+    - ""
+    - "-N"
+    - "{target}"
+    - "-c"
+    - "enumdomusers;enumdomgroups;querydominfo;getdompwinfo"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: rpcclient_text
+  timeout_s: 180
+guidance: |
+  Use when RPC (135) or SMB (445) is open on a Windows host. Needs no credentials. Produces domain
+  user IDENTITIES and domain/password-policy FINDINGS. Linux-native (samba rpcclient).

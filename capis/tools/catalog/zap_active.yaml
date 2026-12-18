@@ -1,0 +1,36 @@
+tool_id: zap_active
+risk_class: exploit
+best_for: >
+  crawl-then-attack coverage of a whole app incl. a JS SPA; reaches far beyond the root URL
+description: >
+  OWASP ZAP full active scan against a discovered HTTP/HTTPS service. It spiders the application
+  (and AJAX-spiders it) to enumerate URLs, then runs ZAP's ACTIVE scanner, which sends attack
+  payloads to probe for injection, XSS, and other classes of issue, reporting each alert as a
+  finding. Because it crawls first, it reaches far more of the app than a single-URL probe.
+  Exploit-class: approval-gated, operator-run via the exploit executor. Contrast zap_baseline,
+  which is PASSIVE enumeration (no attack payloads).
+profile:
+  use_when: >
+    you want thorough crawl-then-attack coverage of a whole app, including a SPA
+  how: >
+    spiders + AJAX-spiders to find URLs, then runs ZAP's active scanner; exploit-class, long-running
+  strengths: >
+    deep crawl reaches far beyond the root; mature scanner engine
+  limits: >
+    slow and heavy; needs the ZAP install/Docker
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: zap-full-scan.py
+  # {target_url} is built from the scope-validated target (+ port). -I = do not exit non-zero on
+  # warnings, so the executor gets exit 0 and the alert summary on stdout (parsed as ZAP alerts).
+  argv_template: ["-t", "{target_url}", "-I"]
+  arguments:
+    target: {type: target, required: true}
+  output_parser: zap_baseline
+  timeout_s: 3600
+guidance: |
+  Use in the exploit phase to actively scan a discovered HTTP/HTTPS web service, spidering first
+  so it covers far more than the root URL. Requires a discovered service and human approval.
+  Target the host:port of the web service. ZAP alerts become findings. Long-running.

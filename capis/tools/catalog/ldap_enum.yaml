@@ -1,16 +1,55 @@
 tool_id: ldap_enum
 risk_class: enumeration
-description: Enumerate directory identities from an exposed LDAP service.
+best_for: >
+  anonymous LDAP enumeration of a directory / domain controller (naming contexts + any
+  anonymously-readable entries) with no credentials and no base DN required
+description: >
+  Anonymous LDAP enumeration via nmap's NSE scripts (ldap-rootdse + ldap-search). ldap-rootdse
+  reads the server's RootDSE — the naming/base contexts (e.g. DC=darkness,DC=htb), supported
+  controls and the domain/forest functional level — which needs no credentials and no base DN.
+  ldap-search then dumps any entries the server exposes to an anonymous bind (capped). This is
+  read-only enumeration: it reads what the directory is willing to hand an unauthenticated client.
+  Credentialed/deeper directory extraction and user-targeted attacks (AS-REP, Kerberoast) are a
+  later, operator-approved step.
+profile:
+  use_when: >
+    an LDAP service (389) or LDAPS (636) is exposed — especially on a likely domain controller
+  how: >
+    nmap --script ldap-rootdse,ldap-search; anonymous, no base DN, no credentials; enumeration
+  strengths: >
+    reveals the base/naming context to drive every later LDAP/AD step, and surfaces anonymous-bind
+    exposure; runs with the nmap you already have (works on Windows)
+  limits: >
+    only what anonymous access allows — a locked-down DC returns just the RootDSE; it does not bind
+    with credentials or enumerate users on its own
 requires: ["service"]
-produces: ["identity"]
+produces: ["identity", "service", "finding"]
 backend:
   kind: subprocess
-  binary: ldapsearch
-  argv_template: ["-x", "-H", "{target}", "-b", "{base_dn}"]
+  binary: nmap
+  # FIXED. The model fills {target} and {ports} (389 and/or 636); the scan type, scripts and the
+  # anonymous RootDSE/search behaviour are baked in. No base DN is needed — that was the old
+  # ldapsearch requirement that made this tool error out.
+  argv_template:
+    - "-sT"
+    - "-Pn"
+    - "-T4"
+    - "-p"
+    - "{ports}"
+    - "--script"
+    - "ldap-rootdse,ldap-search"
+    - "--script-args"
+    - "ldap.maxObjects=50"
+    - "-oX"
+    - "-"
+    - "{target}"
   arguments:
     target: {type: target, required: true}
-    base_dn: {type: string_safe, required: true}
-  output_parser: ldap_users
-  timeout_s: 120
+    ports: {type: port_spec, required: true}
+  output_parser: nmap_ldap
+  timeout_s: 300
 guidance: |
-  Use when an LDAP service is present. Produces Identity facts the exploit phase can use.
+  Use when LDAP (389) or LDAPS (636) is exposed, particularly on a domain controller. It needs no
+  credentials and no base DN: ldap-rootdse always returns the naming context (your base DN for any
+  later step), and ldap-search returns anything anonymous bind is allowed to read. If the server
+  denies anonymous access you still get the RootDSE, which is enough to drive follow-up.

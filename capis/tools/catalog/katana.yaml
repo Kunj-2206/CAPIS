@@ -1,10 +1,21 @@
 tool_id: katana
 risk_class: enumeration
+best_for: >
+  crawling a JS single-page app to enumerate real /rest/... API endpoints other tools never see
 description: >
   Web crawler/spider (ProjectDiscovery katana) against a known-open HTTP service. It follows
   links AND parses JavaScript to enumerate the application's real endpoints — including the API
   routes of a single-page app that path brute-forcing and nmap miss — recording each discovered
   URL (with HTTP status) as a finding. Enumeration: it maps surface; it sends no attack payloads.
+profile:
+  use_when: >
+    a JavaScript single-page app — to enumerate its real endpoints/API routes
+  how: >
+    crawls links AND parses JavaScript to extract URLs; enumeration
+  strengths: >
+    finds /rest/... API routes that brute-forcers and nmap never see
+  limits: >
+    discovery only — feed its URLs to ffuf/dalfox/sqlmap for testing
 requires: ["service"]
 produces: ["finding"]
 backend:
@@ -15,13 +26,18 @@ backend:
   argv_template:
     - "-u"
     - "{target_url}"
+    - "-H"
+    - "{http_host_header}"
     - "-jsonl"
     - "-silent"
     - "-nc"
+    - "-jc"
+    - "-kf"
+    - "all"
     - "-d"
     - "3"
     - "-timeout"
-    - "10"
+    - "15"
   arguments:
     target: {type: target, required: true}
   output_parser: katana_jsonl

@@ -1,0 +1,46 @@
+tool_id: smb_shares
+risk_class: enumeration
+best_for: >
+  listing SMB shares and users (noisier; may need guest/anonymous access)
+description: >
+  SMB share and user enumeration on a known-open SMB service, using nmap's smb-enum-shares and
+  smb-enum-users NSE scripts. It lists the shares the server exposes (and their access level
+  where disclosed) and the local/domain users it discloses — the standard next step after the
+  lighter smb_enum (which covers only OS/dialect/signing). Each share or user becomes a finding.
+  This is enumeration, but NOISIER than smb_enum: smb-enum-shares/users actively query the share
+  and account surface and may require guest/anonymous access to return data. It sends no exploit
+  payloads. The script set is fixed by the artifact author.
+profile:
+  use_when: >
+    after smb_enum, to list the shares and users SMB exposes
+  how: >
+    nmap smb-enum-shares/smb-enum-users; enumeration (noisier)
+  strengths: >
+    reveals share names/access and user accounts
+  limits: >
+    may need guest/anonymous access; returns little on a locked-down host
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: nmap
+  argv_template:
+    - "-sT"
+    - "-Pn"
+    - "-T4"
+    - "-p"
+    - "{ports}"
+    - "--script"
+    - "smb-enum-shares,smb-enum-users"
+    - "-oX"
+    - "-"
+    - "{target}"
+  arguments:
+    target: {type: target, required: true}
+    ports: {type: port_spec, required: true}
+  output_parser: nmap_scripts
+  timeout_s: 600
+guidance: |
+  Use after SMB (445) is known open and smb_enum has covered OS/dialect/signing, to list shares
+  and users. ports: the SMB port (445). Each share/user becomes its own finding. Noisier than
+  smb_enum and may return nothing if anonymous access is denied — that itself is a useful result.

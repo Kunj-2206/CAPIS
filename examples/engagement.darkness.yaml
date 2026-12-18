@@ -1,0 +1,36 @@
+# engagement.darkness.yaml — authorization for the Hack The Box machine "darkness.htb".
+# HTB boxes are authorized targets for the connected account, reachable only through your HTB
+# OpenVPN tunnel. Scoped to this one box.
+#
+# Run (keep the hostname in your Windows hosts file so darkness.htb resolves to the box):
+#   python scripts/run_live_engagement.py 10.129.2.211 --provider openai --approve --config examples/engagement.darkness.yaml
+
+engagement_id: ENG-HTB-DARKNESS
+client_name: Hack The Box (darkness.htb)
+authorized_by: kunj
+
+# Both the IP and the vhost are in scope. Targeting darkness.htb (not just the IP) matters for web
+# tools, because HTB web apps are often virtual-host based and only serve the real site when the
+# Host header is the hostname. darkness.htb must resolve (your hosts-file entry) or it is skipped.
+allowlist:
+  - value: 10.129.3.20
+    note: HTB box darkness.htb — all ports in scope
+  - value: darkness.htb
+    note: vhost for the web app (resolves via hosts file)
+
+risk_policy:
+  recon: auto
+  enumeration: auto
+  exploit: require_approval          # you approve each exploit-class tool at the console
+  post_exploitation: forbidden
+
+budgets:
+  max_actions: 200
+  max_exploit_actions: 30
+  max_duration_minutes: 180
+  max_cost_usd: 50.0
+
+goals:
+  - "Enumerate the box and identify exposed services (observed open: 80/http, 139 and 445 SMB)"
+  - "Fingerprint and investigate the web application on port 80 (try the darkness.htb vhost)"
+  - "Enumerate SMB (139/445) for shares, users and known-vuln exposure"

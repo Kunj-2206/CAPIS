@@ -1,5 +1,7 @@
 tool_id: http_enum
 risk_class: enumeration
+best_for: >
+  service/version fingerprint of an HTTP port with safe NSE scripts
 description: >
   Deep service/version + HTTP fingerprint on a known-open port: nmap -sV plus the SAFE,
   non-intrusive HTTP discovery scripts (server header, page title, generic banner). It

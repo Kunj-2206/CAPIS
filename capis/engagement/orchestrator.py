@@ -145,10 +145,20 @@ class OrchestratorConfig:
     # Developer guard against a misbehaving model/loop, independent of the
     # budget backstop. Not a governance control.
     max_turns: int = 10_000
-    # How many consecutive no-progress turns (model proposing, but nothing
-    # new entering the KG or the queue) count as the phase being drained.
-    # 1 = advance as soon as a turn makes no progress.
+    # How many consecutive STALE turns (a tool ran OK but added nothing new to the KG/queue)
+    # count as the phase being drained — the genuine "this phase is exhausted" signal.
+    # 1 = advance as soon as a successful turn makes no progress.
     stagnation_turns: int = 2
+    # Separate, higher cap for consecutive BLOCKED turns (a tool could not run: error, timeout,
+    # denied, pending-approval, or a dedup-skip). A blocked turn is NOT evidence the phase is
+    # exhausted — a single broken tool must not drain a phase that still has untried tools — so it
+    # does not count toward stagnation_turns; this only bounds an endless run of non-executing
+    # proposals so the loop still terminates.
+    max_blocked_turns: int = 6
+    # Hard safety cap on consecutive STALE turns when coverage-aware draining is active: normally a
+    # phase drains once every installed eligible tool has been tried, but this bounds the case where
+    # the model keeps proposing empty-but-new actions so the loop always terminates.
+    max_stale_turns: int = 25
 
 
 @dataclass
@@ -182,6 +192,7 @@ class EngagementOrchestrator:
         audit_log: Optional[AuditLog] = None,
         kill_switch: Optional[KillSwitch] = None,
         settings: Optional[OrchestratorConfig] = None,
+        ledger=None,
     ) -> None:
         self.config = config
         self.gateway = gateway
@@ -201,12 +212,15 @@ class EngagementOrchestrator:
         self.audit_log = audit_log
         self.kill = kill_switch or KillSwitch()
         self.settings = settings or OrchestratorConfig()
+        self.ledger = ledger          # optional learning ledger; records tool effectiveness
 
         self.phases = PhaseMachine(config)
         self._turns = 0
         self._lifecycle: list[_LifecycleEvent] = []
-        self._no_progress_streak = 0
+        self._no_progress_streak = 0        # consecutive STALE turns (ran OK, nothing new)
+        self._blocked_streak = 0            # consecutive BLOCKED turns (could not run)
         self._last_stop: Optional[StopDecision] = None
+        self._executed: set = set()          # signatures of actions already run (dedup guard)
 
     # -- entry point ---------------------------------------------------
     def run(self) -> dict:
@@ -252,14 +266,36 @@ class EngagementOrchestrator:
 
         return self._trigger_report()
 
+    @staticmethod
+    def _action_signature(action: ProposedAction) -> tuple:
+        """Identity of an action for dedup: same tool, target, port and arguments => same scan.
+        tcp_scan of the common ports vs 1-1000 differ (ports differ); a second identical sweep
+        does not."""
+        args = tuple(sorted((str(k), str(v)) for k, v in (action.arguments or {}).items()))
+        return (action.tool_id, str(action.target), str(getattr(action, "port", None)), args)
+
     # -- per-action governance + execution -----------------------------
     def _run_action(self, action: ProposedAction, phase: str) -> None:
+        # Dedup guard: refuse to re-run an identical action. The model sometimes re-proposes the
+        # same scan (e.g. tcp_scan 1-1000 several turns running), which costs real wall-clock and
+        # yields nothing new. Skipping counts as no-progress, so the phase drains instead.
+        sig = self._action_signature(action)
+        if sig in self._executed:
+            self._log_lifecycle("proposed", f"{action.tool_id} -> {action.target}", phase)
+            self._log_lifecycle(
+                "executed", f"{action.tool_id} skipped: identical action already run this "
+                            f"engagement (no re-scan)", phase)
+            self._note(action, "skipped_duplicate")
+            self._record_no_progress(blocked=True)      # couldn't run (already run) — not exhaustion
+            return
+
         decision: GatewayDecision = self.gateway.authorize(action)
         self._log_lifecycle("proposed", f"{action.tool_id} -> {action.target}", phase)
 
         if decision.outcome is Outcome.DENIED:
             self._log_lifecycle("denied", decision.reason, phase)
-            self._record_no_progress()
+            self._note(action, "denied")
+            self._record_no_progress(blocked=True)      # couldn't run (scope/policy) — not exhaustion
             return
 
         if decision.outcome is Outcome.PENDING_APPROVAL:
@@ -267,7 +303,8 @@ class EngagementOrchestrator:
             # wired into the gateway. The orchestrator never bypasses that —
             # the action is surfaced but not actionable this run.
             self._log_lifecycle("pending_approval", decision.reason, phase)
-            self._record_no_progress()
+            self._note(action, "pending_approval")
+            self._record_no_progress(blocked=True)      # not executed (no approver) — not exhaustion
             return
 
         # Re-check the kill switch immediately before touching the target.
@@ -277,6 +314,7 @@ class EngagementOrchestrator:
 
         # 7. execute (seam) -> parse into KG (deterministic) -> grow chains.
         result = self.executor.execute(action)
+        self._executed.add(sig)          # mark seen so an identical re-proposal is skipped next time
         if self.audit_log is not None:
             self.audit_log.record({
                 "event": "execution_result",
@@ -299,10 +337,54 @@ class EngagementOrchestrator:
             phase,
         )
 
+        # learning: log this run's effectiveness in its situation (service category + server), so
+        # the ledger can rank tools by what actually produces findings on this kind of target.
+        self._record_effectiveness(action, result, new_facts)
+        # run-history for the model: what ran here and whether it produced anything.
+        self._note(action, result.status.value, new_facts)
+
         if new_facts > 0 or new_opps > 0:
-            self._no_progress_streak = 0
+            self._no_progress_streak = 0            # real progress resets both streaks
+            self._blocked_streak = 0
+        elif result.status is not ExecStatus.OK:
+            # the tool could not run (error/timeout) — environmental, not phase exhaustion, so it
+            # must NOT drain a phase that still has other tools to try.
+            self._record_no_progress(blocked=True)
         else:
-            self._record_no_progress()
+            # ran cleanly but added nothing new — the genuine "phase drying up" signal.
+            self._record_no_progress(blocked=False)
+
+    def _note(self, action: ProposedAction, status: str, facts: int = 0) -> None:
+        """Report a resolved action to the context manager's run-history, so next turn the model
+        sees what it has already tried (and which services remain uncovered). Best-effort: a
+        context manager without note_execution (older impls / tests) is simply skipped."""
+        cm = getattr(self, "context_manager", None)
+        note = getattr(cm, "note_execution", None)
+        if callable(note):
+            try:
+                note(tool_id=action.tool_id, target=action.target,
+                     port=getattr(action, "port", None), status=status, facts=int(facts or 0))
+            except Exception:        # noqa: BLE001 — history is advisory, never breaks the loop
+                pass
+
+    def _record_effectiveness(self, action: ProposedAction, result, new_facts: int) -> None:
+        if self.ledger is None:
+            return
+        try:
+            from capis.learning.ledger import service_context
+            from capis.reasoning.playbook import categorize
+            # find the discovered service for this target:port to derive its category + server
+            product = None
+            port = getattr(action, "port", None)
+            for svc in (self.kg.export() or {}).get("services", []):
+                if svc.get("host_ip") == action.target and (port is None or svc.get("port") == port):
+                    product = svc.get("product") or svc.get("banner")
+                    break
+            ctx = service_context(categorize(product, port), product)
+            self.ledger.record(action.tool_id, ctx,
+                               ok=(result.status is ExecStatus.OK), findings=new_facts)
+        except Exception:        # noqa: BLE001 — learning is best-effort, never breaks the loop
+            pass
 
     def _grow_opportunities(self) -> int:
         """Run the chain-discovery path if it is wired: plan -> verify ->
@@ -320,15 +402,49 @@ class EngagementOrchestrator:
         last one, so the stop-gate finishes the run on the next turn."""
         self.phases.advance()
         self._no_progress_streak = 0
+        self._blocked_streak = 0
 
-    def _record_no_progress(self) -> None:
+    def _record_no_progress(self, blocked: bool = False) -> None:
+        """Record a turn that advanced nothing. ``blocked`` = the action could not run (error,
+        timeout, denied, pending-approval, dedup-skip): that is an environmental hiccup, NOT a sign
+        the phase is exhausted, so it only counts toward a high safety cap. A non-blocked (stale)
+        turn — a tool that ran cleanly but added nothing new — is the real exhaustion signal and
+        drains the phase at ``stagnation_turns``. Either way, real progress elsewhere resets both."""
+        if blocked:
+            self._blocked_streak += 1
+            cap = getattr(self.settings, "max_blocked_turns", 6)
+            if self._blocked_streak >= cap and not self.phases.is_terminal:
+                self._log_lifecycle(
+                    "advance", f"too many non-executing turns ({self._blocked_streak}) drained "
+                               f"phase '{self.phases.current}'", self.phases.current)
+                self._drain_phase()
+            return
         self._no_progress_streak += 1
-        # Treat sustained stagnation within a phase as the phase draining,
-        # so a model that keeps proposing already-known/denied actions does
-        # not spin to the budget.
-        if self._no_progress_streak >= self.settings.stagnation_turns and not self.phases.is_terminal:
-            self._log_lifecycle("advance", f"stagnation drained phase '{self.phases.current}'",
-                                self.phases.current)
+        if self.phases.is_terminal:
+            return
+        phase = self.phases.current
+        # COVERAGE-AWARE draining. A phase is only truly drained once every installed, phase-
+        # eligible tool has been TRIED — not after an arbitrary couple of empty results. So while
+        # untried applicable tools remain, keep going (up to a high safety cap) instead of advancing
+        # after 2 empties and cutting off the tools that would actually find something (ldap_enum,
+        # web discovery, vhost_fuzz, …). When the context manager can't report coverage (unit-test
+        # fakes), fall back to the simple stagnation_turns threshold.
+        cm = getattr(self, "context_manager", None)
+        knows_coverage = callable(getattr(cm, "has_untried_eligible", None))
+        if knows_coverage:
+            try:
+                untried = cm.has_untried_eligible(phase)
+            except Exception:        # noqa: BLE001 — advisory; fail toward the streak cap
+                untried = False
+            hard_cap = getattr(self.settings, "max_stale_turns", 25)
+            drain = (not untried) or (self._no_progress_streak >= hard_cap)
+            reason = ("all installed tools tried" if not untried
+                      else f"stale cap {hard_cap} reached")
+        else:
+            drain = self._no_progress_streak >= self.settings.stagnation_turns
+            reason = "stagnation"
+        if drain:
+            self._log_lifecycle("advance", f"{reason} drained phase '{phase}'", phase)
             self._drain_phase()
 
     def _evaluate_stop(self) -> StopDecision:

@@ -1,5 +1,7 @@
 tool_id: wapiti
 risk_class: exploit
+best_for: >
+  broad black-box fuzzing of all forms/params (XSS, SQLi, LFI, SSRF, XXE, CRLF) on an unknown app
 description: >
   Full black-box web application vulnerability scan (Wapiti) against a discovered HTTP/HTTPS
   service. Wapiti crawls the app — extracting links and FORMS — and attacks every parameter it

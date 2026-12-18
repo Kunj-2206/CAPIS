@@ -29,4 +29,6 @@ class ParserService:
         parser_name = defn.backend.output_parser if defn is not None else "raw"
         payload = getattr(result, "payload", None)
         text = payload if isinstance(payload, str) else ("" if payload is None else str(payload))
-        return int(self._parsers.parse(parser_name, text, target=action.target, kg=self._kg))
+        port = getattr(action, "port", None)
+        return int(self._parsers.parse(parser_name, text, target=action.target,
+                                       port=port, kg=self._kg))

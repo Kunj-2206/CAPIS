@@ -1,5 +1,7 @@
 tool_id: dalfox
 risk_class: exploit
+best_for: >
+  reflected / DOM / stored XSS in parameters; the XSS specialist signature scanners miss
 description: >
   XSS scanner (dalfox) against a discovered HTTP/HTTPS service. It discovers parameters, fires
   XSS payloads at them, and reports each injectable parameter with its proof-of-concept URL as a

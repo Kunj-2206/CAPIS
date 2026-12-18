@@ -1,5 +1,7 @@
 tool_id: nikto
 risk_class: exploit
+best_for: >
+  web server misconfigurations, dangerous files and outdated components; strong on classic Apache/nginx/IIS servers
 description: >
   Nikto web server scanner against a discovered HTTP/HTTPS service. Actively probes the server
   for dangerous files and CGIs, outdated components, missing security headers, and common

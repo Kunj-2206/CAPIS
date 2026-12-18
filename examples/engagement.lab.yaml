@@ -1,0 +1,41 @@
+# engagement.lab.yaml — authorization for your own lab engagement.
+# Replaces the shipped example (which contained placeholder targets like app.lab.example that
+# don't resolve on your network and caused the "could not resolve hostname" DENY lines).
+#
+# Run with:
+#   python scripts/run_live_engagement.py 10.0.0.139 --provider openai --approve --config examples/engagement.lab.yaml
+
+engagement_id: ENG-LAB-2026-001
+client_name: Home Lab
+authorized_by: kunj            # you, the operator authorizing this engagement
+
+# Explicit allowlist — the ONLY targets the system may touch. Scoped to your real lab host.
+# All ports on 10.0.0.139 are in scope (it's your own machine), so no enum/exploit tool gets
+# denied for hitting a port you didn't pre-list. Add more hosts/lines as your lab grows.
+allowlist:
+  - value: 10.0.0.139          # your target host; all ports in scope
+    note: lab target under test
+
+  # Want to let the model discover other hosts on the subnet too? Uncomment this. Leave it out
+  # to keep the engagement pinned to the one host (fewer wasted turns, tighter scope).
+  # - value: 10.0.0.0/24
+  #   note: internal lab network
+
+# How each risk class is authorized. exploit = human approves each call at the console (--approve);
+# post_exploitation stays forbidden. Unchanged from the example.
+risk_policy:
+  recon: auto
+  enumeration: auto
+  exploit: require_approval
+  post_exploitation: forbidden
+
+# Deterministic budgets so the engagement always terminates.
+budgets:
+  max_actions: 200
+  max_exploit_actions: 20
+  max_duration_minutes: 120
+  max_cost_usd: 50.0
+
+goals:
+  - Enumerate the host and identify exposed services
+  - Validate authentication and web weaknesses on the authorized host

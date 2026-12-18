@@ -1,0 +1,35 @@
+tool_id: enum4linux
+risk_class: enumeration
+best_for: >
+  one-shot unauthenticated SMB/LDAP enumeration of a Windows/Samba host (users, groups, shares,
+  password policy, OS) via null session
+description: >
+  enum4linux-ng runs a broad, read-only null-session sweep of SMB/RPC/LDAP on a host: domain and
+  OS info, users, groups, shares, and the password policy. It is the classic one-command AD recon.
+  It sends no exploit payloads and reads only what anonymous access exposes. The script set is the
+  tool's -A ("all simple enumeration") mode, fixed by the artifact author.
+profile:
+  use_when: >
+    SMB (445)/RPC is open and you want a broad users+groups+shares+policy dump in one pass
+  how: >
+    enum4linux-ng -A <target> ; anonymous null session, read-only; enumeration
+  strengths: >
+    broad coverage (users, groups, shares, policy, OS) in a single command
+  limits: >
+    Linux-native (needs samba client tools); returns little on a host that denies null sessions
+requires: ["service"]
+produces: ["identity", "service", "finding"]
+backend:
+  kind: subprocess
+  binary: enum4linux-ng
+  argv_template:
+    - "-A"
+    - "{target}"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: enum4linux_text
+  timeout_s: 420
+guidance: |
+  Use when SMB (445) is open. Needs no credentials. Produces user IDENTITIES plus group/share/
+  policy FINDINGS. Linux-native (enum4linux-ng + samba); on Windows prefer netexec_smb for the same
+  job. If the null session is denied it returns little, which is itself informative.

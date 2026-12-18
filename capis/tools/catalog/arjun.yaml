@@ -1,5 +1,7 @@
 tool_id: arjun
 risk_class: enumeration
+best_for: >
+  discovering hidden/undocumented HTTP parameters that crawlers and content scanners miss
 description: >
   Hidden HTTP parameter discovery (Arjun) against a known-open HTTP service. Arjun fuzzes a large
   built-in dictionary of parameter names against an endpoint and reports the ones the application
@@ -8,6 +10,15 @@ description: >
   injection tools (sqlmap, dalfox) and for access-control testing. Enumeration: it discovers
   input surface; it sends parameter names, not attack payloads. It uses its own built-in
   wordlist, so no path is needed.
+profile:
+  use_when: >
+    you want the HIDDEN parameters a crawler/content-scanner can't see
+  how: >
+    fuzzes ~11k parameter names and reports those the app accepts; enumeration
+  strengths: >
+    surfaces undocumented ?debug=/?admin=/?id= inputs — prime injection/IDOR targets
+  limits: >
+    finds parameter NAMES, not vulns — feed results to sqlmap/dalfox
 requires: ["service"]
 produces: ["finding"]
 backend:

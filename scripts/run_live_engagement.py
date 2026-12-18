@@ -62,14 +62,47 @@ from capis.state.opportunity_queue import OpportunityQueue
 from capis.state.planner import Planner
 from capis.state.verifier import Verifier
 from capis.output.reporting import ReportingEngine, render_markdown
+from capis.learning.ledger import ToolLedger
 from capis.tools.parser_service import ParserService
 from capis.tools.parsers import ParserRegistry
 from capis.tools.registry import ToolRegistry
 from capis.tools.scanner_executor import ScannerExecutor
-from capis.tools.exploit_executor import OperatorExploitExecutor
+from capis.tools.exploit_executor import OperatorExploitExecutor, SealedLabExecutor
 from capis.tools.dispatch_executor import DispatchExecutor
+from capis.output.raw_store import RawOutputStore, CapturingExecutor
+from capis.state import graph_export
 
 DEFAULT_CONFIG = ROOT / "examples" / "engagement.example.yaml"
+
+
+def _run_dir(machine: str, target: str, run_id: str) -> Path:
+    """Per-run FOLDER under ~/.capis/runs (CAPIS_LOG_DIR to override), named
+    <UTC-ts>_<machine>_<target>_<runid>/. Everything for the run lands here: events.jsonl (the
+    audit trail), raw/ (every tool's full output + manifest), and graph.json/.cypher/.md (the KG
+    export). One folder per run, so concurrent runs never collide."""
+    import os
+    from datetime import datetime, timezone
+    base = os.environ.get("CAPIS_LOG_DIR") or os.path.join(os.path.expanduser("~"), ".capis", "runs")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(target))
+    d = Path(base) / f"{ts}_{machine}_{safe}_{run_id}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _make_kg():
+    """Build the knowledge graph. If CAPIS_NEO4J_URI is set, store it in Neo4j (a durable, browsable
+    graph database you can query with Cypher and export); otherwise use the in-memory backend.
+    Returns (knowledge_graph, backend_to_close_or_None, label)."""
+    import os
+    if os.environ.get("CAPIS_NEO4J_URI"):
+        from capis.state.neo4j_backend import Neo4jGraphBackend, Neo4jConfigError
+        try:
+            be = Neo4jGraphBackend.from_env()
+            return KnowledgeGraph(backend=be), be, f"neo4j ({os.environ['CAPIS_NEO4J_URI']})"
+        except Neo4jConfigError as e:
+            print(f"[kg] Neo4j requested but unavailable ({e}); using in-memory graph instead.")
+    return KnowledgeGraph(), None, "in-memory"
 
 
 class _LoudAudit(AuditLog):
@@ -77,8 +110,8 @@ class _LoudAudit(AuditLog):
     them, so a live run is a visible trace (not a silent 3-turn empty finish). It is a real
     AuditLog — same hash-chained record — with a print side-effect; it changes no decision."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, path=None) -> None:
+        super().__init__(path=path)      # path => the per-run JSONL trail is persisted to disk
         self.counts = {"proposed": 0, "denied": 0, "pending_approval": 0,
                        "executed_ok": 0, "executed_err": 0, "nmap_runs": 0}
 
@@ -146,21 +179,11 @@ class _InsightExecutor:
             print("        raw output: (empty — the tool ran OK but returned nothing on stdout)")
         return result
 
-class SealedLab(OperatorExploitExecutor):
-    def _invoke(self, argv, action):
-        import subprocess
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=1800, shell=False)
-        out = (p.stdout or "").strip()
-        if out:
-            return p.stdout
-        # no stdout — surface the exit code + stderr so an empty scan explains itself
-        tail = "\n".join((p.stderr or "").strip().splitlines()[-15:]) or "(stderr empty too)"
-        return f"[{argv[0]} exit={p.returncode}; no stdout. stderr tail:]\n{tail}"
-                
+
 def build(target: str, provider: str, config_path: Path,
-          audit: AuditLog | None = None, approver=None):
+          audit: AuditLog | None = None, approver=None, run_dir: Path | None = None):
     cfg = EngagementConfig.load(config_path)
-    kg = KnowledgeGraph()
+    kg, kg_backend, kg_label = _make_kg()
     audit = audit or AuditLog()
     registry = ToolRegistry.default()
     scope = ScopeEnforcer(cfg)
@@ -174,29 +197,48 @@ def build(target: str, provider: str, config_path: Path,
     context = ContextManager(registry, kg, references, queue, coverage=coverage,
                              config=cfg, seed_targets=[target])
 
+    # PREFLIGHT: show which tool binaries are installed on THIS host. Tools whose binary is missing
+    # are hidden from the model entirely, so it never wastes a turn proposing something it can't run.
+    avail = context.available_tool_ids()
+    missing = context.unavailable_tool_ids()
+    print(f"[preflight] {len(avail)} tools available: {', '.join(avail) or '(none)'}")
+    if missing:
+        print(f"[preflight] {len(missing)} hidden (binary not installed here): {', '.join(missing)}")
+
     # BOTH live: a real model proposes, a real executor scans. `logger=print` makes every
     # turn's model decision (and any API error) visible, so a live run is plainly the model
     # deciding — and the _LoudAudit prints the gateway decision + nmap result each turn.
     backend = build_api_backend(provider, logger=print)  # raises loud if the API key is unset
     model = HostedModelDecider(complete=backend.complete)   # the action-proposing decider seam
     # Two real executors behind one dispatcher. recon/enum -> scanner (runs nmap). exploit-class
-    # -> OperatorExploitExecutor, which is FAIL-CLOSED by default: an approved exploit action is
-    # scope-verified and its argv built, but nothing runs until you wire a sealed-lab subclass.
-    # Swap `exploit=` for your sealed-lab executor to actually run exploit tools in your lab.
+    # -> SealedLabExecutor, which actually runs the approved, scope-verified exploit-tool argv as a
+    # contained subprocess (same containment as the scanner). It fires only AFTER the gateway
+    # authorized the action — and for exploit-class that means a human approved it at the console.
+    # To go back to fail-closed (build the argv but never run it), swap in OperatorExploitExecutor.
     scanner = ScannerExecutor(registry, scope, kill_switch=ks)
-    exploit = SealedLab(registry, scope, kill_switch=ks)
-    executor = _InsightExecutor(DispatchExecutor(registry, recon=scanner, exploit=exploit))
+    exploit = SealedLabExecutor(registry, scope, kill_switch=ks)
+    dispatch = DispatchExecutor(registry, recon=scanner, exploit=exploit)
+    # Raw-output pipeline: persist every tool's FULL untruncated output to <run>/raw/ (+ manifest).
+    # CapturingExecutor is transparent — it stores and returns the result unchanged.
+    if run_dir is not None:
+        dispatch = CapturingExecutor(dispatch, RawOutputStore(run_dir))
+    executor = _InsightExecutor(dispatch)
     parsers = ParserService(registry, ParserRegistry.default(), kg)
+
+    # Learning ledger: the orchestrator records each tool's effectiveness-in-situation into it
+    # (best-effort, guarded). Persisted to ~/.capis/tool_ledger.json (CAPIS_LEDGER_PATH to override).
+    ledger = ToolLedger()
 
     orch = EngagementOrchestrator(
         config=cfg, gateway=gateway, context_manager=context, model=model,
         executor=executor, parsers=parsers, knowledge_graph=kg, coverage=coverage,
         reporting=ReportingEngine(knowledge_graph=kg, audit_log=audit),
         opportunity_queue=queue, planner=Planner(kg, registry), verifier=Verifier(kg, registry),
-        audit_log=audit, kill_switch=ks)
+        audit_log=audit, kill_switch=ks, ledger=ledger)
     # backend is returned too so main() can run a free-form LLM ANALYSIS of the collected facts
-    # for the report (separate from the per-turn action-proposing calls).
-    return orch, kg, backend
+    # for the report (separate from the per-turn action-proposing calls). kg_backend lets main()
+    # close a Neo4j driver; kg_label names which graph store is in use.
+    return orch, kg, backend, kg_backend, kg_label
 
 
 def _honest_summary(report: dict, counts: dict) -> str:
@@ -311,16 +353,24 @@ def main(argv=None) -> int:
                         "without it they stay PENDING_APPROVAL and never run")
     args = p.parse_args(argv)
 
-    audit = _LoudAudit()
+    # Persist this run's full event trail to its own append-only JSONL, named by machine + time +
+    # target under ~/.capis/runs (CAPIS_LOG_DIR to override). One file per run = concurrency-safe.
+    import socket
+    import uuid as _uuid
+    machine = (socket.gethostname() or "unknown-host")
+    run_dir = _run_dir(machine, args.target, _uuid.uuid4().hex[:8])
+    log_path = run_dir / "events.jsonl"
+    audit = _LoudAudit(path=str(log_path))
     approver = _console_approver if args.approve else None
     try:
-        orch, kg, backend = build(args.target, args.provider, Path(args.config),
-                                  audit=audit, approver=approver)
+        orch, kg, backend, kg_backend, kg_label = build(
+            args.target, args.provider, Path(args.config),
+            audit=audit, approver=approver, run_dir=run_dir)
     except ModelConfigError as e:
         print(f"cannot start: {e}", file=sys.stderr)
         return 2
 
-    print(f"=== live engagement: target {args.target}, provider {args.provider} ===")
+    print(f"=== live engagement: target {args.target}, provider {args.provider}, kg: {kg_label} ===")
     report = orch.run()
     print("\noutcome      :", report["termination"]["outcome"], "-", report["termination"]["detail"])
     print("turns        :", report["termination"]["turns"])
@@ -341,6 +391,28 @@ def main(argv=None) -> int:
     out = ROOT / "exploration_report.md"
     out.write_text(md, encoding="utf-8")
     print(f"\nFull exploration report written to {out}")
+
+    # Export the WHOLE knowledge graph (every node + edge) for feeding an LLM or loading into Neo4j.
+    try:
+        gpaths = graph_export.write_graph_exports(kg, run_dir)
+    except Exception as e:                                # noqa: BLE001 — export is best-effort
+        gpaths = {}
+        print(f"[graph export] skipped: {e}")
+
+    print(f"\nthis run's folder: {run_dir}")
+    print(f"  events log : {log_path}")
+    print(f"  raw output : {run_dir / 'raw'}  (full untruncated output per tool + manifest.jsonl)")
+    if gpaths:
+        print(f"  graph (LLM): {gpaths.get('json')}")
+        print(f"  graph (md) : {gpaths.get('markdown')}  — paste-ready for ChatGPT/Claude")
+        print(f"  graph (DB) : {gpaths.get('cypher')}  — load into Neo4j (cypher-shell < graph.cypher)")
+
+    # what the system has LEARNED so far — aggregated from ALL run logs in ~/.capis/runs
+    print("\n--- tool effectiveness learned so far (ranked findings/run per situation) ---")
+    print(ToolLedger().summary())
+
+    if kg_backend is not None and hasattr(kg_backend, "close"):
+        kg_backend.close()                                # close the Neo4j driver if one was opened
     return 0
 
 

@@ -13,7 +13,7 @@ Two engagement rules shape this:
     Tool output is operator-run (sealed-lab) data; it is parsed defensively (never executed,
     external XML entities never resolved) and a malformed blob yields zero facts, not a crash.
 
-A parser is ``(raw: str, *, target: str, kg) -> int`` and returns the number of NEW facts it
+A parser is ``(raw: str, *, target: str, port=None, kg) -> int`` and returns the number of NEW facts it
 caused the graph to record — the KG's ``observe_*`` writers are idempotent and return their
 own delta, so re-parsing the same output adds nothing. Parsers are looked up by name in a
 ``ParserRegistry``; an unknown name is an error. The built-in ``raw`` parser records nothing:
@@ -31,6 +31,21 @@ from capis.state.knowledge_graph import KnowledgeGraph
 
 # a parser: raw output + the action's target + the graph -> count of new facts recorded
 Parser = Callable[..., int]
+
+
+def _finding_subject(kg, target: str, port) -> str:
+    """Pick the node a finding attaches to, building the clean host -> service(port) -> finding
+    hierarchy. When the action carried a port, attach to that service node (so port 80 findings
+    hang off :80, SMB off :445, etc.), ensuring the service node exists first; with no port it is
+    a host-wide finding. Returns the subject node id for ``observe_finding``."""
+    if port:
+        try:
+            kg.observe_service(target, int(port))      # idempotent; guarantees the node exists
+            return KnowledgeGraph.service_node_id(target, int(port))
+        except Exception:                              # noqa: BLE001 — bad port -> fall back to host
+            pass
+    kg.observe_host(target)
+    return KnowledgeGraph.host_node_id(target)
 
 
 class ParserRegistry:
@@ -53,14 +68,14 @@ class ParserRegistry:
     def __contains__(self, name: object) -> bool:
         return name in self._parsers
 
-    def parse(self, name: str, raw: str, *, target: str, kg) -> int:
+    def parse(self, name: str, raw: str, *, target: str, port=None, kg) -> int:
         """Dispatch to the named parser, which writes its facts to ``kg`` and returns the
         number of new facts recorded. An unknown parser name is an error (fail loud — a tool
         whose output nobody can read should not have been registered)."""
         fn = self._parsers.get(name)
         if fn is None:
             raise KeyError(f"no parser named {name!r}; known: {sorted(self._parsers)}")
-        return int(fn(raw or "", target=target, kg=kg))
+        return int(fn(raw or "", target=target, port=port, kg=kg))
 
     @classmethod
     def default(cls) -> "ParserRegistry":
@@ -71,6 +86,11 @@ class ParserRegistry:
         reg.register("ldap_users", _parse_ldap_users)
         reg.register("nmap_fingerprint", _parse_nmap_fingerprint)
         reg.register("nmap_scripts", _parse_nmap_scripts)
+        reg.register("nmap_ldap", _parse_nmap_ldap)
+        reg.register("netexec_smb", _parse_netexec_smb)
+        reg.register("enum4linux_text", _parse_enum4linux_text)
+        reg.register("rpcclient_text", _parse_rpcclient_text)
+        reg.register("gobuster_vhost", _parse_gobuster_vhost)
         reg.register("zap_baseline", _parse_zap_baseline)
         reg.register("nuclei_jsonl", _parse_nuclei_jsonl)
         reg.register("nikto_text", _parse_nikto_text)
@@ -78,6 +98,8 @@ class ParserRegistry:
         reg.register("wapiti_json", _parse_wapiti_json)
         reg.register("gobuster_text", _parse_gobuster_text)
         reg.register("ffuf_json", _parse_ffuf_json)
+        reg.register("ffuf_vhost", _parse_ffuf_vhost)
+        reg.register("ffuf_login", _parse_ffuf_login)
         reg.register("arjun_json", _parse_arjun_json)
         reg.register("katana_jsonl", _parse_katana_jsonl)
         reg.register("httpx_json", _parse_httpx_json)
@@ -87,12 +109,12 @@ class ParserRegistry:
 
 # ---- built-in parsers ----
 
-def _parse_raw(raw: str, *, target: str, kg) -> int:
+def _parse_raw(raw: str, *, target: str, port=None, kg) -> int:
     """Assert nothing. Output is kept for the operator; no fact is inferred from it."""
     return 0
 
 
-def _parse_nmap_xml(raw: str, *, target: str, kg) -> int:
+def _parse_nmap_xml(raw: str, *, target: str, port=None, kg) -> int:
     """nmap XML -> hosts + open services. A host is recorded ONLY if it has at least one open
     port. This is deliberate: with ``-Pn`` nmap reports every address in a range as "up", so
     recording every <host> would flood the graph with phantom hosts (a /24 -> 256 ghosts). A
@@ -132,7 +154,7 @@ def _parse_nmap_xml(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_nmap_fingerprint(raw: str, *, target: str, kg) -> int:
+def _parse_nmap_fingerprint(raw: str, *, target: str, port=None, kg) -> int:
     """nmap -sV + safe NSE fingerprint output -> services (with product/version) AND a
     behavioural 'service_fingerprint' finding per service, capturing what the target
     DISCLOSED about itself (server header, page title, OS hint). This is an observation of
@@ -197,7 +219,7 @@ def _fingerprint_detail(svc, scripts: dict) -> str:
     return "; ".join(parts)
 
 
-def _parse_nmap_scripts(raw: str, *, target: str, kg) -> int:
+def _parse_nmap_scripts(raw: str, *, target: str, port=None, kg) -> int:
     """Generic nmap NSE-script output -> findings. Reusable by every enum tool that runs NSE
     scripts (web_content/http-enum, vnc_info, smb_shares, rpc_enum, ...): it records the host,
     its open services, and one behavioural finding per meaningful line of each script's output.
@@ -275,12 +297,158 @@ def _script_findings(kg, subject_id: str, script) -> int:
     return delta
 
 
+_LDAP_IDENT = re.compile(r"(?:sAMAccountName|uid)\s*[:=]\s*([A-Za-z0-9._$-]{1,64})", re.IGNORECASE)
+_LDAP_DN_CN = re.compile(r"\bdn:\s*CN=([^,]{1,64})", re.IGNORECASE)
+
+
+def _parse_nmap_ldap(raw: str, *, target: str, port=None, kg) -> int:
+    """nmap ldap-rootdse / ldap-search XML -> findings AND identities. Records the naming context
+    and any anonymously-readable entries as findings (via _script_findings), and extracts account
+    names (sAMAccountName / uid / the CN of entry DNs) as IDENTITY facts the exploit phase (e.g.
+    pw_spray, AS-REP) can use. Identities appear only when the directory allows anonymous reads;
+    otherwise this still records the RootDSE finding."""
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return 0
+    delta = 0
+    for host in root.findall("host"):
+        addr = _nmap_address(host)
+        if not addr:
+            continue
+        hn = host.find("hostnames/hostname")
+        delta += kg.observe_host(addr, hostname=(hn.get("name") if hn is not None else None))
+        for port_el in host.findall("ports/port"):
+            state = port_el.find("state")
+            if state is None or state.get("state") != "open":
+                continue
+            try:
+                portid = int(port_el.get("portid", ""))
+            except (TypeError, ValueError):
+                continue
+            proto = port_el.get("protocol", "tcp")
+            delta += kg.observe_service(addr, portid, protocol=proto,
+                                        product=_nmap_service_label(port_el.find("service")))
+            subject = KnowledgeGraph.service_node_id(addr, portid, proto)
+            for script in port_el.findall("script"):
+                delta += _script_findings(kg, subject, script)
+                out = script.get("output") or ""
+                names = set(_LDAP_IDENT.findall(out)) | set(_LDAP_DN_CN.findall(out))
+                for nm in (n.strip() for n in names):
+                    if nm and nm.lower() not in ("users", "computers", "builtin"):
+                        delta += kg.observe_identity(nm)
+    return delta
+
+
+# ---- AD enumeration parsers (netexec / enum4linux-ng / rpcclient) --------------------------
+# Tool text output varies by version; these are TOLERANT (regex, skip anything unrecognised, a
+# malformed blob yields zero facts). Account names become IDENTITY facts; host/share/policy lines
+# become FINDINGS. NOTE: the exact line shapes may need tuning against your installed versions.
+_DOMAIN_USER = re.compile(r"(?:^|\s)[A-Za-z0-9_.-]{1,64}\\([A-Za-z0-9_.$-]{1,64})")
+_RPC_USER = re.compile(r"user:\[([^\]]{1,64})\]", re.IGNORECASE)
+_SHARE_LINE = re.compile(r"\b(READ|WRITE|READ,WRITE)\b", re.IGNORECASE)
+_SMB_INFO = re.compile(r"\((name|domain|signing|SMBv1):[^)]*\)", re.IGNORECASE)
+
+
+_VHOST_FOUND = re.compile(r"Found:\s*([A-Za-z0-9._-]+?)(?:\s|$)", re.IGNORECASE)
+
+
+def _parse_gobuster_vhost(raw: str, *, target: str, port=None, kg) -> int:
+    """gobuster vhost output -> a finding per discovered virtual host. Lines look like
+    'Found: admin.darkness.htb (Status: 200) [Size: 1234]'. Each discovered vhost is recorded as a
+    finding on the web service so the operator can add it to hosts and re-target web tools at it."""
+    subject = _finding_subject(kg, target, port or 80)
+    delta = 0
+    for ln in raw.splitlines():
+        line = ln.strip()
+        if not line:
+            continue
+        m = _VHOST_FOUND.search(line)
+        if m:
+            delta += kg.observe_finding(subject, vuln_class="virtual_host",
+                                        detail=line[:300], severity="info",
+                                        title=f"Virtual host: {m.group(1)}")
+    return delta
+
+
+def _parse_netexec_smb(raw: str, *, target: str, port=None, kg) -> int:
+    """NetExec (nxc) SMB output -> host/share/policy findings + domain-user identities. Reads the
+    host info line (OS/domain/signing/SMBv1), '--shares' access lines, '--users' domain\\user
+    lines, and '--pass-pol' policy lines. Anonymous enumeration; nothing is asserted as a CVE."""
+    port = port or 445
+    subject = _finding_subject(kg, target, port)
+    delta = 0
+    seen_users: set = set()
+    for ln in raw.splitlines():
+        line = ln.strip()
+        if not line:
+            continue
+        # domain users -> identities
+        for name in _DOMAIN_USER.findall(line):
+            low = name.lower()
+            if low not in seen_users and not low.endswith("$"):   # skip machine accounts
+                seen_users.add(low)
+                delta += kg.observe_identity(name)
+        # host/domain/signing posture -> one finding
+        if _SMB_INFO.search(line):
+            delta += kg.observe_finding(subject, vuln_class="smb_host_info",
+                                        detail=line[:300], severity="info")
+        # shares with access, and password-policy lines -> findings
+        elif _SHARE_LINE.search(line) and "SMB" in line:
+            delta += kg.observe_finding(subject, vuln_class="smb_share",
+                                        detail=line[:300], severity="info")
+        elif re.search(r"(password|lockout|minimum|complexity)", line, re.IGNORECASE) \
+                and re.search(r"\d", line):
+            delta += kg.observe_finding(subject, vuln_class="smb_password_policy",
+                                        detail=line[:300], severity="info")
+    return delta
+
+
+def _parse_enum4linux_text(raw: str, *, target: str, port=None, kg) -> int:
+    """enum4linux-ng text -> user identities + group/share/policy findings. Tolerant: matches both
+    classic ``user:[name]`` and ``DOMAIN\\user`` shapes, and records notable section lines."""
+    subject = _finding_subject(kg, target, port or 445)
+    delta = 0
+    seen: set = set()
+    for ln in raw.splitlines():
+        line = ln.strip()
+        if not line:
+            continue
+        for name in list(_RPC_USER.findall(line)) + list(_DOMAIN_USER.findall(line)):
+            low = name.lower()
+            if low not in seen and not low.endswith("$"):
+                seen.add(low)
+                delta += kg.observe_identity(name)
+        if re.search(r"\b(share|group|os|domain sid|password policy|lockout)\b", line, re.IGNORECASE):
+            delta += kg.observe_finding(subject, vuln_class="smb_enum",
+                                        detail=line[:300], severity="info")
+    return delta
+
+
+def _parse_rpcclient_text(raw: str, *, target: str, port=None, kg) -> int:
+    """rpcclient null-session output -> user identities (enumdomusers) + domain/policy findings."""
+    subject = _finding_subject(kg, target, port or 445)
+    delta = 0
+    seen: set = set()
+    for name in _RPC_USER.findall(raw):
+        low = name.lower()
+        if low not in seen and not low.endswith("$"):
+            seen.add(low)
+            delta += kg.observe_identity(name)
+    for ln in raw.splitlines():
+        line = ln.strip()
+        if re.search(r"(Domain:|Domain SID|min_password|lockout|password_properties)", line, re.IGNORECASE):
+            delta += kg.observe_finding(subject, vuln_class="rpc_domain_info",
+                                        detail=line[:300], severity="info")
+    return delta
+
+
 _ZAP_ALERT = re.compile(r"^(FAIL|WARN|INFO)(?:-NEW|-INPROG)?:\s+(.+?)\s+\[(\d+)\]\s+x\s+(\d+)",
                         re.MULTILINE)
 _ZAP_SEVERITY = {"FAIL": "high", "WARN": "medium", "INFO": "info"}
 
 
-def _parse_zap_baseline(raw: str, *, target: str, kg) -> int:
+def _parse_zap_baseline(raw: str, *, target: str, port=None, kg) -> int:
     """OWASP ZAP baseline (spider + passive) stdout -> behavioural findings on the host. Each
     alert line (e.g. 'WARN-NEW: X-Frame-Options Header Not Set [10020] x 2') becomes a finding
     recording WHAT ZAP observed passively — an observation, not a CVE verdict. Findings attach
@@ -288,7 +456,7 @@ def _parse_zap_baseline(raw: str, *, target: str, kg) -> int:
     if not target:
         return 0
     delta = kg.observe_host(target)                      # ensure the host node exists (idempotent)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for level, name, plugin_id, count in _ZAP_ALERT.findall(raw):
         name = name.strip()
         vclass = "zap_" + re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:48]
@@ -304,7 +472,7 @@ _NIKTO_META = re.compile(
     r"\d[\d,]*\s+requests?:|No web server found|ERROR:)", re.IGNORECASE)
 
 
-def _parse_nikto_text(raw: str, *, target: str, kg) -> int:
+def _parse_nikto_text(raw: str, *, target: str, port=None, kg) -> int:
     """Nikto text output -> findings on the host. Nikto prints each result as a line starting
     with '+ '; we keep the substantive ones (dangerous files, missing headers, outdated server,
     disclosed server banner) and drop the run metadata (target/time/request-count lines). Each
@@ -312,7 +480,7 @@ def _parse_nikto_text(raw: str, *, target: str, kg) -> int:
     if not target:
         return 0
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for line in raw.splitlines():
         s = line.strip()
         if not s.startswith("+ "):
@@ -325,7 +493,7 @@ def _parse_nikto_text(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_arjun_json(raw: str, *, target: str, kg) -> int:
+def _parse_arjun_json(raw: str, *, target: str, port=None, kg) -> int:
     """Arjun JSON output -> one finding per DISCOVERED hidden parameter. Arjun writes a JSON doc
     keyed by URL, each value carrying a ``params`` list (older/alternate shapes — a bare list, or
     a list of {url, params} objects — are handled too). Each hidden parameter is surface a crawler
@@ -338,7 +506,7 @@ def _parse_arjun_json(raw: str, *, target: str, kg) -> int:
         return 0
 
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     seen: set = set()
 
     def add(url: str, params) -> None:
@@ -367,7 +535,7 @@ def _parse_arjun_json(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_ffuf_json(raw: str, *, target: str, kg) -> int:
+def _parse_ffuf_json(raw: str, *, target: str, port=None, kg) -> int:
     """ffuf -json output -> one finding per discovered path. ffuf prints newline-delimited JSON
     records (one per match); some builds instead emit a single {"results": [...]} document, so
     both are handled. ffuf's -ac auto-calibration already filters the SPA catch-all, so these
@@ -376,7 +544,7 @@ def _parse_ffuf_json(raw: str, *, target: str, kg) -> int:
     if not target:
         return 0
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     seen: set[str] = set()
     found = {"n": 0}
 
@@ -417,14 +585,134 @@ def _parse_ffuf_json(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_katana_jsonl(raw: str, *, target: str, kg) -> int:
+def _ffuf_records(raw: str):
+    """Yield ffuf result dicts from either newline-delimited JSON records (-json on stdout) OR a
+    single {"commandline": ..., "results": [...]} document (-of json -o <file>). Both shapes are
+    produced by different ffuf invocations/builds, so handle both."""
+    recs = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("results"), list):
+            recs.extend(r for r in obj["results"] if isinstance(r, dict))
+        elif isinstance(obj, dict):
+            recs.append(obj)
+    if not recs:                                   # pretty-printed single document
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError:
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("results"), list):
+            recs = [r for r in doc["results"] if isinstance(r, dict)]
+    return recs
+
+
+def _ffuf_baseline(records):
+    """A (status, length) pair that dominates the results is a catch-all baseline (the default
+    host/404 page). Returned so vhost/login parsers can drop it as a safety net beyond ffuf's -ac."""
+    sized = [(r.get("status"), r.get("length")) for r in records if r.get("length") is not None]
+    if not sized:
+        return None
+    common, count = Counter(sized).most_common(1)[0]
+    if count >= 8 and count >= 0.6 * len(records):
+        return common
+    return None
+
+
+def _parse_ffuf_vhost(raw: str, *, target: str, port=None, kg) -> int:
+    """ffuf Host-header fuzzing output -> a finding per discovered virtual host. Each result's FUZZ
+    value is a subdomain word; the vhost is <word>.<target-domain>. ffuf's -ac already filters the
+    default-host response; as a safety net we also drop the dominant (status,length) baseline, so
+    only genuinely-different responses (real vhosts) are recorded."""
+    records = _ffuf_records(raw)
+    if not records:
+        return 0
+    baseline = _ffuf_baseline(records)
+    subject = _finding_subject(kg, target, port or 80)
+    delta = 0
+    seen: set = set()
+    for r in records:
+        status, length = r.get("status"), r.get("length")
+        if baseline is not None and length is not None and (status, length) == baseline:
+            continue
+        inp = r.get("input") if isinstance(r.get("input"), dict) else {}
+        word = inp.get("FUZZ") or ""
+        if not word:
+            continue
+        vhost = word if (target and word.endswith(f".{target}")) else (
+            f"{word}.{target}" if target else word)
+        if vhost in seen:
+            continue
+        seen.add(vhost)
+        bits = [b for b in (f"Status {status}" if status is not None else "",
+                            f"Size {length}" if length is not None else "") if b]
+        suffix = f" ({', '.join(bits)})" if bits else ""
+        delta += kg.observe_finding(subject, vuln_class="virtual_host",
+                                    detail=f"vhost: {vhost}{suffix}"[:300], severity="info",
+                                    title=f"Virtual host: {vhost}")
+    return delta
+
+
+def _parse_ffuf_login(raw: str, *, target: str, port=None, kg) -> int:
+    """login_fuzz / ffuf login output -> candidate usernames (identities) + a finding each, plus a
+    context finding for the dynamically-discovered login form. The FUZZ value is a username; a
+    response that differs from the invalid-login baseline is a username the app treats differently —
+    user enumeration. As a safety net we also drop the dominant (status,length) baseline. Only
+    usernames, the form's field layout, and response metadata are recorded — NEVER a password or any
+    secret."""
+    subject = _finding_subject(kg, target, port or 80)
+    delta = 0
+    # the dynamic probe reports the discovered form at the top level — record it as context
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError:
+        doc = None
+    if isinstance(doc, dict) and isinstance(doc.get("form"), dict):
+        form = doc["form"]
+        login_url = form.get("login_url") or ""
+        fields = f"user='{form.get('user_field','')}' pass='{form.get('pass_field','')}'"
+        if form.get("hidden"):
+            fields += f" hidden={list(form['hidden'].keys())}"
+        delta += kg.observe_finding(subject, vuln_class="login_form",
+                                    detail=f"login form at {login_url} ({fields})"[:300],
+                                    severity="info", title=f"Login form: {login_url}")
+    records = _ffuf_records(raw)
+    if not records:
+        return delta
+    baseline = _ffuf_baseline(records)
+    seen: set = set()
+    for r in records:
+        status, length = r.get("status"), r.get("length")
+        if baseline is not None and length is not None and (status, length) == baseline:
+            continue
+        inp = r.get("input") if isinstance(r.get("input"), dict) else {}
+        user = inp.get("FUZZ") or ""
+        if not user or user in seen:
+            continue
+        seen.add(user)
+        delta += kg.observe_identity(user)
+        bits = [b for b in (f"Status {status}" if status is not None else "",
+                            f"Size {length}" if length is not None else "") if b]
+        suffix = f" ({', '.join(bits)})" if bits else ""
+        delta += kg.observe_finding(subject, vuln_class="valid_username",
+                                    detail=f"login fuzz: candidate user '{user}'{suffix}"[:300],
+                                    severity="low", title=f"Candidate username: {user}")
+    return delta
+
+
+def _parse_katana_jsonl(raw: str, *, target: str, port=None, kg) -> int:
     """katana -jsonl output -> one finding per discovered endpoint. katana nests the URL under
     request.endpoint and the status under response.status_code (older builds put endpoint at the
     top level); both are handled. Each crawled URL is a mapped surface fact, not a vulnerability."""
     if not target:
         return 0
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     seen: set[str] = set()
     for line in raw.splitlines():
         s = line.strip()
@@ -449,13 +737,13 @@ def _parse_katana_jsonl(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_httpx_json(raw: str, *, target: str, kg) -> int:
+def _parse_httpx_json(raw: str, *, target: str, port=None, kg) -> int:
     """httpx -json output -> a fingerprint finding per line, capturing status, title, web server
     and detected tech stack. One probe per line (httpx writes JSONL)."""
     if not target:
         return 0
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for line in raw.splitlines():
         s = line.strip()
         if not s:
@@ -482,7 +770,7 @@ def _parse_httpx_json(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_dalfox_json(raw: str, *, target: str, kg) -> int:
+def _parse_dalfox_json(raw: str, *, target: str, port=None, kg) -> int:
     """dalfox --format json output -> one XSS finding per injectable parameter, recording the
     param, method and PoC URL. dalfox emits a JSON array (terminated by an empty {} that is not a
     result) or JSONL; both are handled. Severity follows dalfox's type tier: V (verified) -> high,
@@ -490,7 +778,7 @@ def _parse_dalfox_json(raw: str, *, target: str, kg) -> int:
     if not target:
         return 0
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
 
     objs = []
     rs = raw.strip()
@@ -531,7 +819,7 @@ def _parse_dalfox_json(raw: str, *, target: str, kg) -> int:
 _GOBUSTER = re.compile(r"^(\S+)\s+\(Status:\s*(\d+)\)(?:\s+\[Size:\s*(\d+)\])?", re.MULTILINE)
 
 
-def _parse_gobuster_text(raw: str, *, target: str, kg) -> int:
+def _parse_gobuster_text(raw: str, *, target: str, port=None, kg) -> int:
     """gobuster dir stdout -> one finding per discovered path (path + HTTP status) on the host.
 
     SPA handling: run with --wildcard, gobuster reports EVERY path on a single-page app because
@@ -554,7 +842,7 @@ def _parse_gobuster_text(raw: str, *, target: str, kg) -> int:
             baseline = common
 
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for path, status, size in hits:
         if baseline is not None and size and (status, size) == baseline:
             continue                                   # SPA catch-all noise, not a real path
@@ -566,7 +854,7 @@ def _parse_gobuster_text(raw: str, *, target: str, kg) -> int:
 _WAPITI_SEV = {1: "low", 2: "medium", 3: "high", 4: "critical"}
 
 
-def _parse_wapiti_json(raw: str, *, target: str, kg) -> int:
+def _parse_wapiti_json(raw: str, *, target: str, port=None, kg) -> int:
     """Wapiti JSON report -> findings on the host. Wapiti's report nests results under
     ``vulnerabilities`` as {category: [ {method, path, info, level, parameter, module, ...} ]}.
     Each entry becomes a finding; Wapiti's numeric level (1..4) maps to low/medium/high/critical.
@@ -581,7 +869,7 @@ def _parse_wapiti_json(raw: str, *, target: str, kg) -> int:
         return 0
 
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for category, items in doc["vulnerabilities"].items():
         if not isinstance(items, list):
             continue
@@ -610,7 +898,7 @@ _SQLMAP_HIT = re.compile(
     re.IGNORECASE)
 
 
-def _parse_sqlmap_text(raw: str, *, target: str, kg) -> int:
+def _parse_sqlmap_text(raw: str, *, target: str, port=None, kg) -> int:
     """sqlmap stdout -> findings on the host. Captures the lines reporting an injectable
     parameter, the injection type/title, and the detected back-end DBMS. An injectable parameter
     is a high-severity finding; the DBMS banner is informational. If sqlmap found nothing
@@ -618,7 +906,7 @@ def _parse_sqlmap_text(raw: str, *, target: str, kg) -> int:
     if not target:
         return 0
     delta = kg.observe_host(target)
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for line in raw.splitlines():
         s = line.strip()
         if not s or not _SQLMAP_HIT.search(s):
@@ -631,7 +919,7 @@ def _parse_sqlmap_text(raw: str, *, target: str, kg) -> int:
     return delta
 
 
-def _parse_nuclei_jsonl(raw: str, *, target: str, kg) -> int:
+def _parse_nuclei_jsonl(raw: str, *, target: str, port=None, kg) -> int:
     """Nuclei JSONL output -> findings on the host. Each line is one matched template; we
     record its name, template id, severity and matched-at URL. These come from predefined
     templates (a signature engine) — recorded as what the template matched, attributed to
@@ -639,7 +927,7 @@ def _parse_nuclei_jsonl(raw: str, *, target: str, kg) -> int:
     if not target:
         return 0
     delta = kg.observe_host(target)                      # ensure the host node exists
-    subject = KnowledgeGraph.host_node_id(target)
+    subject = _finding_subject(kg, target, port)
     for line in raw.splitlines():
         line = line.strip()
         if not line:
@@ -657,11 +945,13 @@ def _parse_nuclei_jsonl(raw: str, *, target: str, kg) -> int:
         matched = str(obj.get("matched-at") or obj.get("matched") or obj.get("host") or "")
         vclass = "nuclei_" + re.sub(r"[^a-z0-9]+", "_", (tid or name).lower()).strip("_")[:48]
         detail = f"{name} [nuclei:{tid}] at {matched} (severity {severity})"
-        delta += kg.observe_finding(subject, vuln_class=vclass, detail=detail, severity=severity)
+        # nuclei's own template name is already human-readable — use it as the finding title.
+        delta += kg.observe_finding(subject, vuln_class=vclass, detail=detail,
+                                    severity=severity, title=name)
     return delta
 
 
-def _parse_ldap_users(raw: str, *, target: str, kg) -> int:
+def _parse_ldap_users(raw: str, *, target: str, port=None, kg) -> int:
     """LDAP/LDIF-style output -> identities. Extracts account names from uid / sAMAccountName
     / cn lines, de-duplicated. Records identities only — never credentials."""
     delta = 0

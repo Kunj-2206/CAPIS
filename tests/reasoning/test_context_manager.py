@@ -6,6 +6,9 @@ opportunity assembly, optional coverage, and budget trimming.
 """
 from __future__ import annotations
 
+import pytest
+
+import capis.reasoning.context_manager as _cm_mod
 from capis.reasoning.context_manager import ContextManager, AssembledContext
 from capis.reasoning.reference_store import ReferenceStore
 from capis.state.knowledge_graph import KnowledgeGraph
@@ -15,6 +18,13 @@ from capis.state.opportunity_queue import OpportunityQueue
 from capis.tools.registry import ToolRegistry
 
 REG = ToolRegistry.default()
+
+
+@pytest.fixture(autouse=True)
+def _all_tools_installed(monkeypatch):
+    # these tests assert phase/risk scoping, not host tool availability; pretend every tool's
+    # binary is installed so the preflight doesn't filter on this (tool-less) CI host.
+    monkeypatch.setattr(_cm_mod.shutil, "which", lambda b: "/usr/bin/" + str(b))
 
 
 class _Coverage:

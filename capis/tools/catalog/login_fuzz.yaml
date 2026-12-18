@@ -1,0 +1,59 @@
+tool_id: login_fuzz
+risk_class: exploit
+best_for: >
+  username enumeration against a discovered login form, with the request generated DYNAMICALLY at
+  runtime (no saved per-target request file) — auto-detects the form fields and fuzzes usernames
+description: >
+  Dynamic login fuzzing. At runtime CAPIS fetches the target (and common login paths on the same
+  host), auto-detects the login form — action, method, the username field, the password field, and
+  any hidden/CSRF fields — then submits each candidate username from a wordlist with a deliberately
+  WRONG fixed password, and reports the usernames whose response differs from the invalid-login
+  baseline (classic user enumeration). Nothing is saved per target; the request is built from the
+  live form every run. It never submits a real credential and records no secret — password spraying
+  / brute force is a separate, explicitly-approved step. EXPLOIT-class and APPROVAL-GATED: it sends
+  real (wrong-password) login attempts, so each run needs operator approval and runs through the
+  sealed-lab executor. Implemented by capis/tools/login_probe.py (stdlib only — no extra installs).
+profile:
+  use_when: >
+    a web app with a login form is discovered and you want to enumerate valid usernames, without
+    capturing a request by hand
+  how: >
+    fetches the page, auto-detects the <form> (fields + CSRF), submits each username with a wrong
+    password, reports responses that differ from the invalid baseline; exploit-class, approval-gated
+  strengths: >
+    fully dynamic (no per-target login.req to save); follows CSRF tokens; stays on the in-scope host;
+    stdlib-only so it runs anywhere
+  limits: >
+    username enumeration only (wrong password) — pair with a credential source to authenticate;
+    needs a username list (CAPIS_USERLIST overrides the packaged fallback); point it at the login
+    page with arguments.path if the form isn't on the root
+requires: ["service"]
+produces: ["identity", "finding"]
+backend:
+  kind: subprocess
+  binary: python
+  # Runs the dynamic probe. {target_url} is the scope-verified http://<ip>[:port][/path] (the model
+  # can set arguments.path to point at a known login page; the probe also auto-tries common login
+  # paths on the SAME host). {userlist} = CAPIS_USERLIST or the packaged fallback. The probe keeps
+  # every request on the in-scope host and submits only a known-WRONG password. Output is ffuf-shaped
+  # JSON ({"results":[...]} + the discovered form) read by the ffuf_login parser.
+  argv_template:
+    - "-m"
+    - "capis.tools.login_probe"
+    - "{target_url}"
+    - "--userlist"
+    - "{userlist}"
+    - "--max"
+    - "1500"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: ffuf_login
+  timeout_s: 600
+guidance: |
+  Use after a web app with a login form is discovered, to enumerate valid usernames against THIS
+  target — no request capture needed. The probe auto-detects the form at runtime. Optional:
+    - arguments.path = /login   (point it at the login page if it isn't on the root)
+    - CAPIS_USERLIST=C:\path\to\allusers.txt   (overrides the small packaged username fallback)
+  Each candidate username that responds differently from the invalid baseline becomes an identity +
+  a finding; feed those to the credential/spray step. EXPLOIT-class: every run is approval-gated and
+  runs through the sealed-lab executor (it submits real, wrong-password login attempts).

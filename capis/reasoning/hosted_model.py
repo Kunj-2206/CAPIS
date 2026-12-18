@@ -63,6 +63,11 @@ class HostedModelDecider:
             "opportunities": list(getattr(context, "opportunities", ())),
             "coverage": getattr(context, "coverage", None),
             "targets": getattr(context, "targets", {}),
+            # the live KG findings (with content), the engagement's action history, and per-service
+            # tool coverage — so the model reasons over what was found and what it has already tried.
+            "findings": list(getattr(context, "findings", ())),
+            "history": list(getattr(context, "history", ())),
+            "service_coverage": list(getattr(context, "service_coverage", ())),
         }
 
     @staticmethod

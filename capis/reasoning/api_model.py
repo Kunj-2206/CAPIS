@@ -346,6 +346,10 @@ def build_api_model(provider: str = "openai", **kwargs) -> HostedModelDecider:
 
 # --------------------------------------------------------------------------- prompt / parse
 
+from capis.learning.ledger import ToolLedger
+from capis.reasoning.playbook import render_playbook
+
+
 def _render_user(request: dict) -> str:
     """Render the sanitized per-turn context as a compact JSON brief for the model. Contains
     only what the context manager surfaced — counts, eligible tools, references, opportunities,
@@ -354,8 +358,8 @@ def _render_user(request: dict) -> str:
         "phase": request.get("phase"),
         "known_state": request.get("state", {}),
         "eligible_tools": [
-            {k: t.get(k) for k in ("tool_id", "risk_class", "description",
-                                   "requires", "produces", "guidance") if k in t}
+            {k: t.get(k) for k in ("tool_id", "risk_class", "description", "requires",
+                                   "produces", "guidance", "best_for", "profile") if k in t}
             for t in request.get("eligible_tools", []) if isinstance(t, dict)
         ],
         "validated_opportunities": request.get("opportunities", []),
@@ -364,19 +368,71 @@ def _render_user(request: dict) -> str:
         "in_scope_targets": (request.get("targets") or {}).get("in_scope", []),
         "discovered_hosts": (request.get("targets") or {}).get("discovered_hosts", []),
         "discovered_services": (request.get("targets") or {}).get("discovered_services", []),
+        # what tools have actually FOUND (KG findings, with content + a notable flag), what has
+        # already been TRIED (action history), and which tools have run per service.
+        "knowledge_graph_findings": request.get("findings", []),
+        "actions_already_taken": request.get("history", []),
+        "service_coverage": request.get("service_coverage", []),
     }
+    # Per-service tool guidance, RANKED by the learned ledger (read fresh each turn from disk, so
+    # it reflects what has worked this engagement and across machines) and annotated with each
+    # tool's best_for. The ledger is best-effort; if it can't be read, ranking is just omitted.
+    try:
+        ledger = ToolLedger()
+    except Exception:                                    # noqa: BLE001 — guidance, never load-bearing
+        ledger = None
+    best_for_map = {t.get("tool_id"): t.get("best_for")
+                    for t in brief["eligible_tools"] if t.get("best_for")}
+    profiles_map = {t.get("tool_id"): t.get("profile")
+                    for t in brief["eligible_tools"] if t.get("profile")}
+    # eligible_tools is already preflight-filtered (only installed tools), so use it as the set of
+    # available tools the playbook may suggest — the model is never pointed at an uninstalled tool.
+    available = {t.get("tool_id") for t in brief["eligible_tools"] if t.get("tool_id")}
+    playbook_text = render_playbook(
+        str(request.get("phase")), brief["discovered_services"], brief["in_scope_targets"],
+        ledger=ledger, best_for=best_for_map, profiles=profiles_map, available=available)
+
     return (
         "Current engagement context (JSON below). Choose the single best next action for the "
-        "'" + str(request.get("phase")) + "' phase, or declare the phase drained.\n"
-        "Targeting rules:\n"
+        "'" + str(request.get("phase")) + "' phase, or declare the phase drained.\n\n"
+        + (playbook_text + "\n\n" if playbook_text else "")
+        + "General rules:\n"
         "- Prefer a SPECIFIC host as the target: a 'discovered_hosts' entry, or a single IP or "
-        "hostname from 'in_scope_targets'. Do NOT scan a whole subnet/CIDR (e.g. a /24) unless no "
-        "specific host is known — a -Pn subnet sweep is very slow and usually times out.\n"
-        "- At the start of recon the knowledge graph is empty, so begin with the first specific "
-        "in-scope host, not the subnet.\n"
-        "- Web/HTTP exploit tools (e.g. nuclei) apply ONLY once a web service (http/https, or an "
-        "HTTP service on any port) has been discovered. If the discovered services are non-web "
-        "(e.g. SMB, RPC, VNC), do not propose web exploit tools for them.\n\n"
+        "hostname from 'in_scope_targets'. Do NOT scan a whole subnet/CIDR unless no specific host "
+        "is known — a -Pn subnet sweep is very slow and usually times out.\n"
+        "- CHECK 'actions_already_taken' FIRST. Never propose a tool+target+port that already "
+        "appears there (any status) — it will be skipped and waste the turn. Pick a tool you have "
+        "NOT run on that target, or move to another service.\n"
+        "- COVER EVERY SERVICE, not just HTTP. 'service_coverage' lists each discovered host:port "
+        "and the tools already run on it. Enumerate and (when permitted) test SMB/microsoft-ds "
+        "(445), netbios (139), msrpc (135), VNC (5900), etc. with their applicable tools before "
+        "declaring a phase drained — a service whose 'tools_run' is empty is unexplored.\n"
+        "- PURSUE FINDINGS. 'knowledge_graph_findings' is what tools actually found. A finding with "
+        "\"notable\": true — or whose 'detail' exposes an endpoint/URL, API, login, admin area, "
+        "upload or backup — is a lead: choose a tool that investigates it further rather than "
+        "repeating broad scans.\n"
+        "- DRILL INTO A SPECIFIC URL/PATH. To point a web tool at an exact path from a finding's "
+        "detail (e.g. a Swagger doc at /api-docs/swagger.yaml, or an injectable route), include it "
+        "as an argument: \"arguments\": {\"path\": \"/api-docs/swagger.yaml\"}. The path is applied "
+        "to the scope-verified host automatically (it cannot leave scope); a query string is "
+        "allowed (e.g. \"/rest/products/search?q=test\").\n"
+        "- Follow the PLAYBOOK above: for each discovered service, pick the next tool in its chain "
+        "that you have NOT already run.\n"
+        "- Web/HTTP exploit tools apply only once a web/HTTP service is discovered.\n"
+        "- DISCOVER WEB CONTENT BEFORE INJECTION TESTING. An injection scanner (sqlmap, dalfox) "
+        "against a site with no known endpoints usually finds 'no links/forms' and nothing else. If "
+        "'knowledge_graph_findings' has no web paths/endpoints for this service yet, first run "
+        "content discovery (gobuster, ffuf, katana, arjun) to surface routes and parameters; THEN "
+        "run the injection tool against a discovered route via \"arguments\": {\"path\": \"...\"}.\n"
+        "- USE THE VHOST. If a discovered host has a hostname (a vhost such as darkness.htb in "
+        "'discovered_hosts'/'in_scope_targets'), prefer the HOSTNAME as the web target so the server "
+        "serves the real virtual host rather than a default/empty page on the bare IP.\n"
+        "- LOOK FOR OTHER VHOSTS. If the web app on a hostname looks thin/static (just a landing "
+        "page), run vhost_fuzz against the HOSTNAME to discover sibling virtual hosts (admin., dev., "
+        "portal.) — the real app often lives on one of those, not on the path surface.\n"
+        "- arjun / sqlmap / dalfox need a DYNAMIC endpoint. Aim them (via arguments.path) at a route "
+        "that takes input (a form or a URL with parameters) found by content discovery or the crawl "
+        "— not at a static root, where they correctly find nothing.\n\n"
         + json.dumps(brief, indent=2, default=str)
     )
 
