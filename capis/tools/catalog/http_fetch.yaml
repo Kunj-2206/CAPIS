@@ -1,0 +1,56 @@
+tool_id: http_fetch
+risk_class: enumeration
+best_for: >
+  read the ACTUAL body of a discovered endpoint (a JS file, an API response, an HTML page) into the
+  knowledge graph, so the model can reason over content — not just "the endpoint exists"
+description: >
+  Layer-1 content fetch. Tier-0 tools record that a path exists (status/size); this records what it
+  SAYS. One read-only GET to the scope-verified URL (connecting by IP, presenting the hostname in
+  the Host header), then it extracts the page title, links, HTML comments, **referenced
+  endpoints/paths** (the chaining seed — e.g. an `/api/v1/invite/generate` named inside
+  `inviteapi.min.js`), interesting strings (token/key/invite/auth…), and a bounded body excerpt,
+  and writes them to the KG. This is what turns discovery into an attack chain: once the model can
+  READ a JS file or an API response, it can decide the next step (forge an invite, hit an API,
+  follow a flow). Read-only enumeration — a single GET, no payloads, redirects not followed.
+profile:
+  use_when: >
+    a specific endpoint has been discovered (a JS file, an API route, a login/registration page) and
+    you need its CONTENT to decide what to do next — read it before acting on it
+  how: >
+    one GET to the endpoint, extracts title/links/comments/referenced-endpoints/interesting-strings
+    + a body excerpt into the KG; enumeration
+  strengths: >
+    gives the model the actual content to reason over; surfaces endpoints referenced inside JS/HTML
+    as new leads; stdlib-only so it runs anywhere
+  limits: >
+    one endpoint per call (set arguments.path to the exact path); excerpt is bounded (full body is in
+    the run's raw store); does not execute JS — it reads the source
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  # Runs the Layer-1 fetch script by path ({content_fetch}) so the subprocess never imports the capis
+  # package/pydantic. {target_url} is the scope-verified http://<ip>[:port][/path] — set
+  # arguments.path to the exact endpoint to read (e.g. /js/inviteapi.min.js). {http_host_header} is
+  # "Host: <hostname>" so a name-based vhost serves real content. --max-bytes bounds the excerpt kept
+  # for the KG (the full body is captured in the run's raw store).
+  argv_template:
+    - "{content_fetch}"
+    - "{target_url}"
+    - "--host-header"
+    - "{http_host_header}"
+    - "--session-file"
+    - "{session_file}"
+    - "--max-bytes"
+    - "6000"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: content_json
+  timeout_s: 120
+guidance: |
+  Use to READ a specific discovered endpoint before acting on it — point it at the exact path with
+  arguments.path (e.g. /js/inviteapi.min.js, /api/v1/invite, /register). The model should fetch a
+  referenced JS file or an API route whenever it needs the content to decide the next move. Each
+  endpoint referenced inside the fetched body becomes a new lead to pursue. Read-only GET; redirects
+  are reported, not followed, so it stays on the in-scope host.

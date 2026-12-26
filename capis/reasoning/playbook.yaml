@@ -1,12 +1,15 @@
 # CAPIS engagement PLAYBOOK — the strategy the model is given in every prompt.
 #
 # This is DATA, not code: edit it freely to change how the engagement is run. Each turn the model
-# is shown the rows that match the CURRENTLY discovered services, with the ordered tool chain for
-# the current phase, and it picks the next tool it has not already run. The model still decides —
-# this just sequences the options so it covers the surface instead of looping on one tool.
+# is shown the rows that match the CURRENTLY discovered services, with a set of CANDIDATE tools for
+# the current phase. These candidates are a COVERAGE + PRIORITY hint, NOT a required sequence and
+# NOT an attack path: the model chooses the next action itself — the best-fitting tool it has not
+# run, or a move a live finding suggests — and is free to ignore the listed order entirely. The
+# list exists only so the model remembers which tools fit a service (so it covers SMB/LDAP/etc.,
+# not just HTTP) instead of looping; nothing here dictates how a machine must be approached.
 #
-# To add a tool: put its tool_id into the right chain below (and make sure a catalog artifact of
-# that name exists). To change strategy: reorder, add, or remove tool_ids.
+# To make a tool a candidate: put its tool_id under the right category below (and make sure a
+# catalog artifact of that name exists). Order is a soft priority hint only.
 version: 1
 
 # ---- recon: find live hosts and their open ports/services ----
@@ -33,15 +36,22 @@ service_categories:
     names: [ldap]
     ports: [389, 636]
 
-# ---- per category, the ordered tool chain for each phase ----
+# ---- per category, the CANDIDATE tools for each phase (priority hint, NOT a required order) ----
+# These lists say which tools FIT a service; they do not sequence them. The model picks by fit and
+# by what findings suggest, and may run them in any order or skip ones that don't apply. The
+# transform tool (general decode/convert/identify) is deliberately NOT tied to a category here: it
+# applies to DATA, not a service, so it is always eligible and the model invokes it whenever a value
+# needs decoding — it is never a fixed step in any list.
 chains:
   http:
-    # Discovery first: fingerprint -> find virtual hosts -> find pages/content (quick, then deep,
-    # then crawl) -> only then hidden parameters. httpx is intentionally omitted from the default
-    # chain: on Windows the installed `httpx` is usually the Python HTTP library (a different tool)
-    # that errors here, wasting a step; re-add it only where ProjectDiscovery httpx is on PATH.
-    enumeration: [service_scan, http_enum, vhost_fuzz, web_content, ffuf, gobuster, katana, arjun]
-    exploit: [nuclei, nikto, dalfox, sqlmap, wapiti, login_fuzz, zap_active]
+    # Rough priority only: fingerprint and content/vhost discovery tend to pay off before parameter
+    # or injection work, but the model orders these itself and follows leads first. httpx is omitted
+    # on purpose: on Windows the installed `httpx` is usually the Python HTTP library (a different
+    # tool) that errors here; re-add it only where ProjectDiscovery httpx is on PATH.
+    # browser_fetch / browser_action are the Layer-4 browser primitives for client-rendered apps;
+    # they are hidden automatically on a host without Playwright, so listing them is safe everywhere.
+    enumeration: [service_scan, http_enum, vhost_fuzz, web_content, ffuf, gobuster, katana, http_fetch, browser_fetch, arjun]
+    exploit: [nuclei, nikto, dalfox, sqlmap, wapiti, login_fuzz, browser_action, zap_active]
   smb:
     enumeration: [smb_enum, smb_shares]
     exploit: [smb_vuln]
@@ -59,11 +69,37 @@ chains:
     exploit: []
 
 # ---- rules shown with every playbook ----
+# These are general heuristics, NOT a fixed procedure. The candidate lists above are priority hints;
+# the model chooses each action by fit and by what findings reveal, and follows a live lead over the
+# next listed tool every time. Nothing here encodes a per-machine attack path.
 rules:
-  - For each discovered service, run the tools in its chain for the current phase, in the order listed.
-  - Run each tool once. If it errors or adds no new facts, move to the NEXT tool — never re-run it.
+  - The per-service tool lists are CANDIDATES in rough priority order, not a sequence to execute in order. Pick the best-fitting tool you have not run for a service, or a move a finding suggests — deviate freely.
+  - Run each tool once per target. If it errors or adds no new facts, choose a DIFFERENT tool or pursue a finding — never re-run the same one.
   - For web tools (ffuf, gobuster, katana, vhost_fuzz, http_enum), TARGET THE HOSTNAME (e.g. darkness.htb), not the bare IP. A name-based IIS/vhost site 302-redirects bare-IP requests to its hostname, so an IP-targeted scan sees only identical redirects and finds nothing; targeting the hostname makes the server serve its real content.
-  - On a web service, DISCOVER FIRST: find virtual hosts (vhost_fuzz) and pages (web_content, ffuf, gobuster, katana) before parameter discovery or any injection/login testing.
+  - On a web service it usually pays to DISCOVER before testing — find virtual hosts (vhost_fuzz) and pages (web_content, ffuf, gobuster, katana) before parameter discovery or injection/login testing — but this is a heuristic, not a gate: follow a strong lead whenever you have one.
   - If vhost_fuzz finds a virtual host, treat it as a new web surface: re-target the web tools at that hostname.
+  - When a finding surfaces a specific endpoint whose CONTENT matters — a JavaScript file, an API route, a login/registration/invite page — use http_fetch with arguments.path set to that exact path to READ it before acting. Reason over the returned content, and pursue any endpoint it references (an /api/... named inside a JS file is a lead to fetch next).
+  - If a value you read is encoded, compressed, obfuscated, or opaque (a base64/hex blob, a token or JWT, a ROT-looking string), or you have a hash to identify or a name to expand into usernames, use the transform tool (arguments.data = the value, op = auto) and act on what it decodes. It applies to data at any time — it is not a step in any list.
+  - Once you have READ enough to decide on a specific HTTP action — call a discovered API, forge or redeem an invite, register an account, submit a login, drive a multi-step flow — use http_request (exploit-class) and COMPOSE the request in arguments: method (GET/POST/...), path (the exact endpoint), headers (JSON object, e.g. {"Content-Type":"application/json"}), body. Cookies persist per host, so authenticate with one call then reuse the session on the next. Read the response it returns, then decide the next step.
   - Web/HTTP exploit tools apply only to a discovered web (http/https) service.
-  - When every tool in every discovered service's chain has run, declare the phase drained.
+  - Declare the phase drained only when no candidate tool and no open lead would reveal anything new — not merely because the listed tools happen to have run.
+  - EXPLORE THE WHOLE FRONTIER. Each action expands the knowledge graph — a fetched page reveals endpoints, a decode reveals a route, a login opens access-controlled surface. The context lists UNEXPLORED LEADS, the discovered endpoints you have NOT yet fetched or requested. Do NOT stop or declare done while that list is non-empty; pursue each lead (fetch the path, request the API route) until it is empty. Having already run a tool is never a reason to stop, because the same tool against a new path, or against the same path now that you hold a session, is a new action that can reveal more.
+  # ---- exploit-phase methodology: how to turn a mapped surface into a proven finding ----
+  # General access-control testing principles. They name no route, field, payload or vulnerability —
+  # they describe HOW to decide, so they generalise to any target. The model still originates every
+  # specific request.
+  - AUTHORIZATION IS TESTED BY ACTION, NOT BY OBSERVATION. This is an AUTHORIZED engagement. A capability the application itself declares — an API route it advertises, above all a state-changing one (POST/PUT/DELETE/PATCH) or one labelled for a role you do not currently hold — is an UNTESTED control until you call it with your current session and observe whether it is enforced. "The route exists" is not a finding; "my session was allowed to call it" or "it was denied" is. Never set a declared route aside as "just enumeration" or "not evidence of a flaw" — exercising it IS the access-control test, and the context marks the ones you have not yet exercised.
+  - DON'T STOP AT THE USER SURFACE. Once you hold a session, re-reading the pages your own role is meant to see is not the objective. The objective is to find where you can EXCEED your privilege or reach data/actions you should not — so prioritise the declared state-changing routes and routes named for other roles over re-fetching ordinary user pages.
+  - A STATE-CHANGING ENDPOINT MAY HONOUR MORE THAN THE FORM SHOWS. Mutating endpoints (update/settings/create/… routes) frequently accept fields the visible UI never sends, and their response usually echoes back the fields it accepted. Include the fields the route's name, the surrounding responses, and the data you already hold imply, then read what comes back to see what the server honoured. You decide which fields; the response tells you if it mattered.
+  - A NON-200 IS INFORMATION, NOT A WALL. A corrective/validation error is the server telling you the required shape — adjust exactly what it names and retry. A 401/403 means the action needs a session or a higher privilege — try it authenticated, or after you gain access. A 405 means the route is real but wants a different method — use the method the route map declares. Treat the first non-200 as the next clue, not as "done".
+  - WATCH FOR OUTPUT THAT CHANGES WITH YOUR INPUT. When the same endpoint returns a different response after you change what you send — a different size, new content, or a value you did not have before — that is the server processing your input, and the context flags it as "response changed with input". Read the differing response and reason about what your input produced. Output you recognize as a command's result (a user, a directory listing, file contents), a leaked secret, or your own input reflected back tells you the input reached code, a shell, or a query. One such response is evidence; draw your own conclusion from what you actually see rather than re-sending the same probe.
+  - MATCH THE ENCODING THE ENDPOINT EXPECTS. Send a request the way the endpoint takes it. A sink surfaced as an HTML form (a form with named fields, such as register or login) posts URL-ENCODED — set arguments.form with those field names and CAPIS url-encodes it for you — while a JSON API (a route the app describes as JSON, or one that answered you in JSON) takes a JSON body. Sending JSON to a form, or a form to a JSON API, makes the server read NO fields and reject you with "fill in all fields" or "missing parameter". Default to the form's own encoding for register/login and other HTML-form submissions; use JSON only where the endpoint is a JSON API.
+  - A REDIRECT CAN BE A REJECTION, NOT A SUCCESS. A state-changing POST (register, login, submit) that 302-redirects back to the SAME form with an ?error= (or ?message=) parameter FAILED — read that error; do not treat the 3xx as a win and move on. "Please fill in all fields" (or missing/empty-field errors) almost always means the server could not parse your body, so match the form's content-type — an HTML form expects url-encoded fields (set arguments.form), not JSON — and retry the SAME request. Any later step that depends on that action (for example logging in to an account you believed you registered) will keep failing until you fix the rejected request itself.
+  - A 401/403 ON A ROUTE YOU ALREADY REACHED MEANS YOU WERE LOGGED OUT, NOT THAT YOUR PAYLOAD IS WRONG. If a route returned 2xx earlier under your session but now returns 401/403 (the context flags this as SESSION LOST), your session dropped — re-sending the same request with a different body will keep failing. Re-authenticate — log in again, then re-apply any privilege change you had made, and only then retry the lever. Do not keep iterating payloads against a route that is refusing your whole session.
+  - CONFIRM A PRIVILEGE BEFORE YOU LEAN ON IT. A privilege gain inferred from a response echo (e.g. an "is_admin" field coming back set) is provisional until an independent request confirms it. When the application declares an authorization/role-check route (a "check if admin / check if authenticated" endpoint in its route map), call it to verify your state; if an elevated route then returns 401/403, the escalation did not hold for this session — re-authenticate or re-escalate rather than assuming the access is live.
+  # ---- post-foothold methodology: what to do once you can run commands on a host ----
+  # General host-operation heuristics. They name no file, no credential, no CVE and no box — they
+  # describe HOW to operate on any foothold. The model originates every command; CAPIS ships none.
+  - YOU DECIDE WHEN A COMMAND RAN — THEN STOP RE-PROVING IT. If you inject a command and the response comes back carrying that command's OUTPUT (whatever you ran — id, whoami, hostname, cat, ls — the content you asked for, not the application's normal reply), execution is confirmed. You judge this from the response you already have; there is no magic string to wait for. Once it is confirmed, do NOT keep re-sending probes to re-confirm it — that is wasted motion. Operationalise the foothold — reuse that exact injectable request as a local_enum / host_exec web channel (put __CMD__ where your command went) and move to enumerating the host.
+  - ONCE YOU HOLD A FOOTHOLD, SWEEP THE HOST FOR EVERY WAY UP. Command execution on a host — via a command-injection point (host_exec channel=web) or SSH (channel=ssh) — is a foothold, not the finish. Run local_enum FIRST — it sweeps the host for ALL the common escalation roads — who you are and your groups, what you can run as another user (sudo), SUID/SGID binaries, file capabilities, world-writable files and jobs, cron, running processes, the kernel/OS version, and readable config/.env files. Read the leads, then take the road your foothold supports with host_exec.
+  - NO SINGLE ESCALATION PATH IS THE ANSWER. Privilege escalation has many roads and the right one depends on the host — a harvested credential reused on another service (e.g. SSH) is ONE road, but so is a sudo rule you can abuse, a SUID binary, a writable file or cron job the system trusts, a dangerous capability or group membership, or an outdated kernel. Do not fixate on finding a password; weigh every lead local_enum surfaced and pursue the one that actually fits. A harvested credential is surfaced as an @ref and a reuse sink — reference it by @ref and its value is filled in for you — but it is only one option among the leads.

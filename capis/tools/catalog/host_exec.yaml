@@ -1,0 +1,84 @@
+tool_id: host_exec
+risk_class: exploit
+best_for: >
+  the agent's HANDS on a gained foothold — run ONE command the model composed on a host the
+  engagement already has execution or SSH access to, and read its output: harvest a file, check
+  privileges, pivot with reused credentials
+description: >
+  Layer-5 governed command primitive on a FOOTHOLD. http_request acts over HTTP against a service;
+  this runs one model-composed command on a host the engagement has already gained a foothold on,
+  over one of two channels the model chooses. 'ssh' authenticates to the SCOPE-FIXED target and runs
+  the command (credential supplied by @ref and written to a temp file — never the command line,
+  never the KG; password via paramiko/sshpass, or a private-key path). 'web' runs the command
+  through a command-injection point the model already found: the model gives a request template with
+  a __CMD__ marker, and the command is substituted and sent, reusing the per-host session so an
+  authenticated injection point works. Containment is structural: the SSH host is fixed to the
+  scope-verified target and the web URL is the scope-verified URL; only the COMMAND is the model's
+  (CAPIS ships no payloads). EXPLOIT-class and APPROVAL-GATED: every call is operator-approved. The
+  command's output is written to the KG; credential values never are.
+profile:
+  use_when: >
+    the engagement HOLDS a foothold (code execution via an injection point, or SSH with a reused
+    credential) and needs to run a command on the host — read a file, check 'id'/'sudo -l', pivot
+  how: >
+    one model-composed command over channel=ssh (ssh_host is scope-fixed, ssh_user + cred=@ref) or
+    channel=web (inject via a __CMD__ template, session reused); exploit-class, approval-gated
+  strengths: >
+    turns a foothold into real host interaction the catalog can't enumerate; credential reuse over
+    SSH; secrets ride temp files + @refs, never the argv or the KG; stdlib (+optional paramiko)
+  limits: >
+    one command per call; needs a foothold first (an injection point, or a credential to reuse);
+    SSH password auth needs paramiko or sshpass present (else supply a key) — it reports if neither is
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  # The model composes the command via action.arguments.command (-> {exec_command_file}, a temp file,
+  # never the argv). {exec_channel} is allowlist-checked (ssh|web). SSH: {ssh_host} is the
+  # scope-verified target, {ssh_user} is sanitised, {exec_cred_file} holds the @ref-resolved secret in
+  # a temp file. WEB: {target_url} is the scope-verified URL, {method} is allowlisted, and
+  # {inject_template_file} carries the model's __CMD__ template; {session_file} reuses the host session.
+  argv_template:
+    - "{host_exec}"
+    - "--channel"
+    - "{exec_channel}"
+    - "--command-file"
+    - "{exec_command_file}"
+    - "--ssh-host"
+    - "{ssh_host}"
+    - "--ssh-user"
+    - "{ssh_user}"
+    - "--cred-file"
+    - "{exec_cred_file}"
+    - "--inject-url"
+    - "{target_url}"
+    - "--inject-method"
+    - "{method}"
+    - "--inject-template-file"
+    - "{inject_template_file}"
+    - "--host-header"
+    - "{http_host_header}"
+    - "--session-file"
+    - "{session_file}"
+    - "--timeout"
+    - "30"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: host_exec_json
+  timeout_s: 90
+guidance: |
+  Use this ONCE YOU HOLD A FOOTHOLD. Compose the command in action.arguments:
+    - channel: "ssh" (you have a credential to log in with) or "web" (you have a command-injection point)
+    - command: the exact command to run on the host, e.g. cat /path/to/a/config file; id; sudo -l
+  For channel=ssh also set:
+    - ssh_user: the account to log in as
+    - cred:     the credential, BY REFERENCE — e.g. @cred1 for a password you harvested (the real
+                value is substituted for you and never shown); or a path to a private key
+  For channel=web also set:
+    - path:           the exact injectable endpoint (becomes the scope-fixed URL)
+    - method:         the HTTP method of the injectable request
+    - inject_template: the request body/params with __CMD__ where your command goes, e.g.
+                       {"username":"x;__CMD__;"}  (the session is reused, so an authed point works)
+  The output (stdout) is recorded so you can read what the command returned and decide the next step
+  — harvest a credential from a file, check your privileges, then pivot. EXPLOIT-class: approval-gated.

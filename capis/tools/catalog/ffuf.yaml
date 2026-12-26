@@ -46,9 +46,9 @@ backend:
     - "-o"
     - "{report_json}"
     - "-t"
-    - "50"
+    - "{threads}"
     - "-maxtime"
-    - "240"
+    - "{fuzz_maxtime}"
   arguments:
     target: {type: target, required: true}
   output_parser: ffuf_json

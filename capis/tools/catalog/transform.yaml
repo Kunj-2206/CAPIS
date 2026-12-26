@@ -1,0 +1,79 @@
+tool_id: transform
+risk_class: enumeration
+best_for: >
+  make sense of DATA you already have — decode/convert an encoded or obfuscated string, identify a
+  hash, or generate username permutations from a name — so you can act on what it really says
+description: >
+  Layer-2 GENERAL data transform / decoder. This is a reusable capability, NOT a box-specific
+  tool and NOT part of any fixed chain: the model decides WHEN to use it and on WHAT, and the tool
+  only performs the transform. Give it a value (arguments.data) and an operation (arguments.op).
+  With op=auto it tries a battery of common encodings (base64/base64url/base32/ascii85/hex/url/
+  html/gzip/zlib and all 25 ROT-N rotations, plus two-stage wrappings like base64->gzip) and RANKS
+  the candidates by how meaningful each decode looks, so a random-looking string a page or API
+  returned becomes readable content. It also does: jwt (decode a token's header+payload, never
+  verifying the signature), hashid (identify the likely hash algorithm by length/format — NO
+  cracking), and permute-name (turn a person's name into candidate usernames — string formatting,
+  the names are UNCONFIRMED guesses). It performs NO network I/O — it transforms data already in the
+  knowledge graph — so it is enumeration-class, stdlib-only, and runs anywhere. Decoded output and
+  any endpoints/paths it reveals are written back to the KG as new leads to reason over.
+profile:
+  use_when: >
+    a finding carries a value that is encoded, encrypted-looking, compressed, or opaque (a
+    base64/hex blob, a token, a JWT, a ROT-obfuscated hint), or you have a hash to identify or a
+    name to expand into usernames — decode/convert/identify it, THEN act on the result
+  how: >
+    one local transform of arguments.data per call (op=auto ranks candidate decodings); no network;
+    enumeration-class; results + any referenced endpoints go back into the KG
+  strengths: >
+    general and target-agnostic (same tool for ROT13 on one box and base64+gzip on the next);
+    auto-detects and ranks; surfaces endpoints hidden inside decoded content as new leads; stdlib
+  limits: >
+    transforms DATA only — it does not fetch (use http_fetch) or act (use http_request); hashid
+    identifies, it does not crack; permute-name output is unconfirmed guesses to test, not accounts
+# It operates on DATA already in the graph (a value the model read, which lives in a finding), so
+# it requires a finding to exist. NOTE: requires/produces only drive the symbolic planner's chain
+# search — they do NOT gate what the model may pick. The model's eligibility is by risk_class, so
+# transform is surfaced every enumeration/exploit turn and the model invokes it whenever a value
+# needs decoding; this just stops the planner treating it as a one-step goal from an empty graph.
+requires: ["finding"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  # Runs the stdlib Layer-2 transform script by path ({transform_bin}) so the subprocess imports no
+  # capis package/pydantic (same pattern as content_fetch/http_action/login_probe). {op} is the
+  # model-chosen operation, allowlisted via `choices`. {transform_input_file} carries the
+  # model-supplied value to transform (arguments.data) in a temp file — never on the command line —
+  # so arbitrary content (leading '-', JSON, binary-ish text) can't be mis-read as a flag. No
+  # target is contacted: this is pure local data processing.
+  argv_template:
+    - "{transform_bin}"
+    - "--op"
+    - "{op}"
+    - "--data-file"
+    - "{transform_input_file}"
+    - "--max-bytes"
+    - "4000"
+  arguments:
+    target: {type: target, required: true}
+    op:
+      type: string_safe
+      default: auto
+      choices: [auto, base64, base64url, base32, ascii85, hex, url, html,
+                rot-all, rot13, gzip, zlib, jwt, hashid, permute-name]
+  output_parser: transform_json
+  timeout_s: 60
+guidance: |
+  A GENERAL data-processing capability — use it whenever a value you already have needs decoding,
+  converting, or identifying before you can act on it. Compose the call in arguments:
+    - data: the value to transform (required) — e.g. a base64/hex string, a ROT-looking hint, a
+      JWT, a hash digest, or a person's name. Paste the exact value from a finding's detail.
+    - op:   the operation (default "auto"). Use "auto" when you do not know the encoding — it tries
+      the common ones and ranks the results, best first. Use a specific op when you know it:
+      base64 / base64url / base32 / ascii85 / hex / url / html, gzip / zlib, jwt, hashid,
+      permute-name.
+  Set target to the current in-scope host (governance only — no request is sent; the value is
+  decoded locally). Read the decoded output in the returned finding, then decide the next move:
+  if the decode reveals an endpoint/path, http_fetch it or http_request against it; if hashid names
+  an algorithm, note it; if permute-name returns candidate usernames, feed them to a username test.
+  This tool only transforms data — it never fetches or acts; that is http_fetch / http_request.

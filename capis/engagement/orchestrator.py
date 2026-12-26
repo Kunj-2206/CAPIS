@@ -37,7 +37,10 @@ One turn, in order:
 """
 from __future__ import annotations
 
+import dataclasses
+import re
 import time
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -221,6 +224,45 @@ class EngagementOrchestrator:
         self._blocked_streak = 0            # consecutive BLOCKED turns (could not run)
         self._last_stop: Optional[StopDecision] = None
         self._executed: set = set()          # signatures of actions already run (dedup guard)
+        # loop breaker: how many times each (tool,target,port,status,response) recurred with no new
+        # facts, and the (tool,target,port)s that have stalled (same result too many times) so the
+        # model is told to pivot instead of hammering the same failing request with varied args.
+        self._response_repeat: dict = {}
+        self._stalled: set = set()
+        # Authenticated re-exploration: when the engagement gains a new capability (an authenticated
+        # access or a discovered credential), the same read/fuzz that was already run becomes worth
+        # re-running — it may now return more (e.g. a 401 endpoint once a session is held). We fold an
+        # "auth epoch" into the dedup signature so a re-run after a capability gain is NOT a duplicate.
+        self._auth_epoch = 0
+        self._capabilities = 0               # last-seen count of accesses + credentials held
+        # CHURN-AWARE PROGRESS (borrowed from RedAmon's productivity score, adapted to CAPIS's
+        # deterministic KG-delta model). CAPIS already measures progress from the KG, not from the
+        # model's self-report — but it treated ANY new fact as progress, so a flood of recon breadth
+        # (dozens of web_endpoints off one page) masked a real stall and the run ground on. These
+        # fields separate ATTACK-CHAIN ADVANCE (a capability, lever, decode step — convergence) from
+        # mere BREADTH (map growth), so a breadth-only run still drains, and the measured progress
+        # state is surfaced back to the model so its reasoning stays grounded in what actually changed.
+        self._iters_since_chain_advance = 0  # turns since the attack chain last advanced
+        self._axis_ledger: dict = {}         # semantic axis -> {"attempts", "advances"} (payload-insensitive)
+        self._dup_hits = 0                   # identical actions skipped as already-run
+        self._recent_verdicts: deque = deque(maxlen=self._PRODUCTIVITY_WINDOW)
+        self._last_result_by_sig: dict = {}  # action signature -> short result summary (for dedup-skip surfacing)
+
+    _STALL_SIGNAL = 3     # surface a stall note to the model after this many identical no-progress results
+    _STALL_BLOCK = 5      # stop re-running the (tool,target,port) after this many — force a pivot
+
+    # -- churn-aware productivity knobs --------------------------------
+    # Findings that MOVE THE ATTACK FORWARD (a capability, a lever, a decode step) rather than just
+    # widen the recon map. Judged by SHAPE (the finding's class), never by a specific route — so this
+    # stays signature-free and general. Everything not listed (web_endpoint/web_content/web_path/
+    # http_response/session_state/service_fingerprint/dead_end/wapiti_*) is BREADTH.
+    _CHAIN_ADVANCE_CLASSES = frozenset((
+        "auth_success", "breakthrough", "access_controlled", "api_route", "action_negotiation",
+        "action_result", "encoded_data", "decoded_content", "login_form", "web_form", "vuln"))
+    _CHURN_GRACE = 3          # early turns tolerate breadth-only; after this, breadth stops masking a stall
+    _CHURN_STALL_CAP = 12     # breadth-only / empty for this many turns with NO chain advance -> drain
+    _AXIS_EXHAUST = 4         # same semantic axis tried this many times with no advance -> exhausted
+    _PRODUCTIVITY_WINDOW = 6  # window for the "unproductive verdicts recently" score signal
 
     # -- entry point ---------------------------------------------------
     def run(self) -> dict:
@@ -249,17 +291,33 @@ class EngagementOrchestrator:
             self._turns += 1
             phase = self.phases.current
 
+            # Reflect any capability gained last turn (a login/credential) BEFORE assembling, so the
+            # model sees the breakthrough and a tool set that is fresh again for authenticated work.
+            self._refresh_auth_epoch()
+
             # 3. assemble context, 4. model proposes WHAT (may be None).
             context = self.context_manager.assemble(phase)
             action = self.model.propose(context)
 
             if action is None:
-                # Model has nothing new for this phase -> it is drained.
-                # Advancing past the last phase makes the pipeline terminal,
-                # which the stop-gate reads as exploration-done next turn.
+                # The model said "done". But do NOT stop while the KG still has unvisited leads —
+                # that is the "explore until the frontier is empty" rule. Give it another turn (the
+                # frontier is in its context) instead of draining, bounded by the blocked-turn cap so
+                # a model that genuinely won't continue still terminates.
+                open_leads = self._open_leads()
+                if open_leads and self._blocked_streak < getattr(self.settings, "max_blocked_turns", 6):
+                    self._log_lifecycle(
+                        "continue", f"model said done but {len(open_leads)} unvisited KG lead(s) "
+                                    f"remain — keep exploring", phase)
+                    self._record_no_progress(blocked=True)
+                    continue
                 self._log_lifecycle("advance", f"model drained phase '{phase}'", phase)
                 self._drain_phase()
                 continue
+
+            # 5b. resolve any @v<n> value references to the EXACT held value, so the model submits a
+            #     decoded code verbatim instead of retyping (and garbling) a long token.
+            action = self._resolve_value_refs(action, context)
 
             # 6. govern every action through the single chokepoint.
             self._run_action(action, phase)
@@ -267,26 +325,176 @@ class EngagementOrchestrator:
         return self._trigger_report()
 
     @staticmethod
-    def _action_signature(action: ProposedAction) -> tuple:
-        """Identity of an action for dedup: same tool, target, port and arguments => same scan.
-        tcp_scan of the common ports vs 1-1000 differ (ports differ); a second identical sweep
-        does not."""
+    def _resolve_value_refs(action: ProposedAction, context) -> ProposedAction:
+        """Replace @<id> tokens in the action's arguments with the exact value the context exposes
+        for that ref — a decoded code (@v1), or a credential for the test account the engagement
+        controls (@reg_user / @reg_pass). The model references a held value by id rather than copying
+        a long token (which it transcribed wrongly across turns) or inventing a password it then
+        can't reuse to log in. A secret value (e.g. @reg_pass) is substituted here even though the
+        model was never shown its literal. Leaves everything else untouched; a token that matches no
+        held ref (e.g. a literal 'a@b.c' email) is left exactly as written."""
+        refs = {a["id"]: a["value"] for a in getattr(context, "assets", ())
+                if isinstance(a, dict) and a.get("id") and a.get("value")}
+        if not refs or not getattr(action, "arguments", None):
+            return action
+        pat = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)\b")
+
+        def walk(v):
+            if isinstance(v, str):
+                return pat.sub(lambda m: refs.get(m.group(1), m.group(0)), v)
+            if isinstance(v, dict):
+                return {k: walk(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x) for x in v]
+            return v
+
+        resolved = walk(action.arguments)
+        if resolved == action.arguments:
+            return action
+        return dataclasses.replace(action, arguments=resolved)
+
+    def _action_signature(self, action: ProposedAction) -> tuple:
+        """Identity of an action for dedup: same tool, target, port, arguments AND auth epoch => same
+        scan. tcp_scan of the common ports vs 1-1000 differ (ports differ); a second identical sweep
+        does not. The auth epoch is included so that once the engagement logs in (a new capability),
+        a previously-run read/fuzz is a DIFFERENT action — the model can go back and run it
+        authenticated instead of being told it already ran."""
         args = tuple(sorted((str(k), str(v)) for k, v in (action.arguments or {}).items()))
-        return (action.tool_id, str(action.target), str(getattr(action, "port", None)), args)
+        return (action.tool_id, str(action.target), str(getattr(action, "port", None)), args,
+                self._auth_epoch)
+
+    def _refresh_auth_epoch(self) -> None:
+        """Bump the auth epoch when the engagement has gained a capability (an authenticated access
+        or a discovered credential) since we last looked. A capability gain is a BREAKTHROUGH — it is
+        real progress — so we clear the stall set and reset the no-progress / blocked streaks: the
+        phase does not drain just because every tool ran once, and the whole tool set is fresh for
+        authenticated exploration. The context manager reads self._auth_epoch to scope its coverage."""
+        try:
+            exp = self.kg.export() or {}
+            caps = len(exp.get("accesses", []) or []) + len(exp.get("credentials", []) or [])
+        except Exception:                                   # noqa: BLE001 — never break the loop
+            caps = self._capabilities
+        if caps > self._capabilities:
+            self._capabilities = caps
+            self._auth_epoch += 1
+            self._stalled.clear()
+            self._no_progress_streak = 0
+            self._blocked_streak = 0
+        cm = getattr(self, "context_manager", None)
+        if cm is not None:
+            cm._auth_epoch = self._auth_epoch               # scope the model's coverage view to it
+
+    # -- churn-aware productivity --------------------------------------
+    def _chain_counts(self) -> tuple:
+        """A cheap snapshot of the KG used to tell a CHAIN ADVANCE from mere breadth: the count of
+        advance-class findings, plus the capability count (accesses + credentials). Best-effort —
+        returns (0, 0) if the KG can't be read, so progress tracking never breaks the loop."""
+        try:
+            exp = self.kg.export() or {}
+            findings = exp.get("findings", []) or []
+            adv = sum(1 for f in findings
+                      if isinstance(f, dict) and f.get("vuln_class") in self._CHAIN_ADVANCE_CLASSES)
+            caps = len(exp.get("accesses", []) or []) + len(exp.get("credentials", []) or [])
+            return adv, caps
+        except Exception:                                   # noqa: BLE001
+            return 0, 0
+
+    @staticmethod
+    def _axis_of(action: ProposedAction) -> tuple:
+        """The SEMANTIC axis of an action: tool, target, port, path, and the SET of argument keys —
+        but NOT their values. So re-POSTing one endpoint with ten payloads, or re-fuzzing one path
+        with three wordlists, all collapse onto a single axis, and repetition is caught even when the
+        model varies the payload every turn. General — it is the shape of the request, not any route."""
+        args = getattr(action, "arguments", None) or {}
+        raw = str(args.get("path") or args.get("url") or "")
+        # light path normalization (no cross-module dep): drop scheme+host, query and fragment.
+        path = raw.split("#", 1)[0].split("?", 1)[0]
+        if "://" in path:
+            path = "/" + path.split("://", 1)[1].split("/", 1)[-1] if "/" in path.split("://", 1)[1] else "/"
+        path = path.rstrip("/") or "/"
+        return (action.tool_id, str(action.target), str(getattr(action, "port", None)),
+                path, tuple(sorted(str(k) for k in args)))
+
+    def _record_turn_productivity(self, action: ProposedAction, advanced: bool, grew: bool) -> None:
+        """Update the churn signals for one executed turn. ``advanced`` = the attack chain moved
+        forward (a capability/lever/decode finding, or a new opportunity); ``grew`` = any new fact at
+        all (advance or breadth). The axis ledger records whether this axis has ever advanced."""
+        self._iters_since_chain_advance = 0 if advanced else self._iters_since_chain_advance + 1
+        self._recent_verdicts.append("advance" if advanced else ("breadth" if grew else "none"))
+        axis = self._axis_of(action)
+        slot = self._axis_ledger.setdefault(axis, {"attempts": 0, "advances": 0})
+        slot["attempts"] += 1
+        if advanced:
+            slot["advances"] += 1
+        cm = getattr(self, "context_manager", None)
+        if cm is not None:
+            cm._productivity = self._productivity()
+
+    def _exhausted_axes(self) -> list:
+        """Axes tried ``_AXIS_EXHAUST``+ times that have never once advanced the chain — a lever the
+        model keeps pulling with nothing to show. Rendered as short 'tool path' labels for the model."""
+        out = []
+        for (tool, _t, _p, path, _keys), s in self._axis_ledger.items():
+            if s["attempts"] >= self._AXIS_EXHAUST and s["advances"] == 0:
+                out.append(f"{tool} {path}".strip())
+        return sorted(set(out))
+
+    def _productivity(self) -> dict:
+        """A continuous productivity read, mapped to a tier. The dominant signal is how long the
+        attack chain has been stalled (turns of breadth/empty with no advance); repeated exhausted
+        axes and identical-action skips add to it. Surfaced to the model (as state, not a command)
+        and used as an EARLY drain trigger. Pure measurement — it prescribes no action."""
+        stall = self._iters_since_chain_advance
+        max_axis = max((s["attempts"] for (_a, s) in self._axis_ledger.items()
+                        if s["advances"] == 0), default=0)
+        unproductive = sum(1 for v in self._recent_verdicts if v != "advance")
+        score = stall + 2 * max(0, max_axis - self._AXIS_EXHAUST + 1) + max(0, unproductive - 3) + self._dup_hits
+        if score < 3:
+            tier = "green"
+        elif score < 6:
+            tier = "yellow"
+        elif score < 9:
+            tier = "orange"
+        else:
+            tier = "red"
+        return {"tier": tier, "score": score, "chain_stall": stall,
+                "exhausted_axes": self._exhausted_axes()}
 
     # -- per-action governance + execution -----------------------------
     def _run_action(self, action: ProposedAction, phase: str) -> None:
+        # Refresh the auth epoch first, so a read/fuzz re-proposed after a login counts as a new
+        # action (authenticated) rather than a duplicate of its unauthenticated run.
+        self._refresh_auth_epoch()
         # Dedup guard: refuse to re-run an identical action. The model sometimes re-proposes the
         # same scan (e.g. tcp_scan 1-1000 several turns running), which costs real wall-clock and
         # yields nothing new. Skipping counts as no-progress, so the phase drains instead.
         sig = self._action_signature(action)
         if sig in self._executed:
+            self._dup_hits += 1
             self._log_lifecycle("proposed", f"{action.tool_id} -> {action.target}", phase)
             self._log_lifecycle(
                 "executed", f"{action.tool_id} skipped: identical action already run this "
                             f"engagement (no re-scan)", phase)
-            self._note(action, "skipped_duplicate")
+            # surface the prior result so the model sees its own earlier outcome instead of a silent
+            # skip — it can then read that state (e.g. a success it already achieved) and move on,
+            # rather than re-proposing the same call it cannot tell succeeded.
+            prior = self._last_result_by_sig.get(sig)
+            self._note(action, f"skipped: identical to a prior run → {prior}" if prior
+                       else "skipped_duplicate")
             self._record_no_progress(blocked=True)      # couldn't run (already run) — not exhaustion
+            return
+
+        # Loop breaker: this (tool,target,port) has already returned the same result too many times
+        # with no new findings. Re-running it (even with tweaked args) hasn't helped, so skip and
+        # make the model pivot to a different request or tool.
+        loop_key = (action.tool_id, str(action.target), str(getattr(action, "port", None)))
+        if loop_key in self._stalled:
+            self._log_lifecycle("proposed", f"{action.tool_id} -> {action.target}", phase)
+            self._log_lifecycle(
+                "executed", f"{action.tool_id} skipped: same result {self._STALL_BLOCK}x with no new "
+                            f"findings — pivot to a different request or tool", phase)
+            self._note(action, "skipped_stalled")
+            self._record_no_progress(blocked=True)
             return
 
         decision: GatewayDecision = self.gateway.authorize(action)
@@ -324,12 +532,24 @@ class EngagementOrchestrator:
                 "cost": result.cost,
             })
 
+        # short summary of what this action returned, so a later identical proposal can be shown its
+        # own prior result instead of silently skipped (keeps the model's narrative grounded).
+        _payload = getattr(result, "payload", None)
+        self._last_result_by_sig[sig] = (str(_payload)[:120] if _payload else result.status.value)
+
         new_facts = 0
         new_opps = 0
+        advanced = False
         if result.status is ExecStatus.OK:
+            pre_adv, pre_caps = self._chain_counts()
             new_facts = int(self.parsers.ingest(result))
             new_opps = self._grow_opportunities()
             self.coverage.update()
+            post_adv, post_caps = self._chain_counts()
+            # a CHAIN ADVANCE = a new advance-class finding, a capability gain, or a new opportunity.
+            # breadth (more endpoints/pages) grows new_facts but does NOT advance the chain.
+            advanced = (post_adv > pre_adv) or (post_caps > pre_caps) or (new_opps > 0)
+            self._record_turn_productivity(action, advanced, grew=new_facts > 0)
 
         self._log_lifecycle(
             "executed",
@@ -343,6 +563,23 @@ class EngagementOrchestrator:
         # run-history for the model: what ran here and whether it produced anything.
         self._note(action, result.status.value, new_facts)
 
+        # loop breaker: track identical no-progress responses. A response that keeps coming back
+        # unchanged while adding nothing new is a dead end; after a few repeats tell the model (so it
+        # can reason its way out), and after a few more stop re-running it so the run doesn't spin.
+        if result.status is ExecStatus.OK and new_facts == 0:
+            payload = getattr(result, "payload", None)
+            fp = (action.tool_id, str(action.target), str(getattr(action, "port", None)),
+                  str(result.status.value), (str(payload)[:400] if payload else ""))
+            n = self._response_repeat.get(fp, 0) + 1
+            self._response_repeat[fp] = n
+            if n == self._STALL_SIGNAL:
+                summary = (str(payload)[:120] if payload else "empty response")
+                self._note(action, f"repeated identical result x{n} with no new findings "
+                                   f"({summary}) — change the request or try another tool")
+            if n >= self._STALL_BLOCK:
+                self._stalled.add((action.tool_id, str(action.target),
+                                   str(getattr(action, "port", None))))
+
         if new_facts > 0 or new_opps > 0:
             self._no_progress_streak = 0            # real progress resets both streaks
             self._blocked_streak = 0
@@ -354,6 +591,22 @@ class EngagementOrchestrator:
             # ran cleanly but added nothing new — the genuine "phase drying up" signal.
             self._record_no_progress(blocked=False)
 
+        # CHURN-AWARE DRAIN. The streak reset above still treats breadth as progress (so early recon
+        # is not punished), but once the attack chain has not advanced for CHURN_STALL_CAP turns — even
+        # while breadth keeps the fact count ticking up — the line is stalling behind a wall of recon
+        # noise. Drain so the engagement pivots instead of mapping forever. Bounded and guarded; the
+        # existing gates remain the primary drains. Only fires on a genuine chain stall, never on a
+        # turn that just advanced.
+        if (result.status is ExecStatus.OK and not advanced
+                and self._iters_since_chain_advance >= self._CHURN_STALL_CAP
+                and not self.phases.is_terminal):
+            self._log_lifecycle(
+                "advance", f"attack chain stalled {self._iters_since_chain_advance} turns "
+                           f"(breadth only, no advance) drained phase '{self.phases.current}'",
+                self.phases.current)
+            self._drain_phase()
+            self._iters_since_chain_advance = 0
+
     def _note(self, action: ProposedAction, status: str, facts: int = 0) -> None:
         """Report a resolved action to the context manager's run-history, so next turn the model
         sees what it has already tried (and which services remain uncovered). Best-effort: a
@@ -361,11 +614,28 @@ class EngagementOrchestrator:
         cm = getattr(self, "context_manager", None)
         note = getattr(cm, "note_execution", None)
         if callable(note):
+            # the specific path this action targeted (if any) marks that path VISITED, removing it
+            # from the exploration frontier so the engagement moves on to unvisited leads.
+            args = getattr(action, "arguments", None) or {}
+            path = args.get("path") or args.get("url") or ""
             try:
                 note(tool_id=action.tool_id, target=action.target,
-                     port=getattr(action, "port", None), status=status, facts=int(facts or 0))
+                     port=getattr(action, "port", None), status=status, facts=int(facts or 0),
+                     path=str(path))
             except Exception:        # noqa: BLE001 — history is advisory, never breaks the loop
                 pass
+
+    def _open_leads(self) -> list:
+        """The KG exploration frontier (unvisited leads), via the context manager. Empty list when
+        the context manager can't report it (older impls / unit fakes)."""
+        cm = getattr(self, "context_manager", None)
+        fn = getattr(cm, "_frontier", None)
+        if callable(fn):
+            try:
+                return list(fn())
+            except Exception:        # noqa: BLE001 — advisory, never breaks the loop
+                return []
+        return []
 
     def _record_effectiveness(self, action: ProposedAction, result, new_facts: int) -> None:
         if self.ledger is None:
@@ -436,9 +706,12 @@ class EngagementOrchestrator:
                 untried = cm.has_untried_eligible(phase)
             except Exception:        # noqa: BLE001 — advisory; fail toward the streak cap
                 untried = False
+            open_leads = bool(self._open_leads())      # KG frontier: unvisited discovered leads
             hard_cap = getattr(self.settings, "max_stale_turns", 25)
-            drain = (not untried) or (self._no_progress_streak >= hard_cap)
-            reason = ("all installed tools tried" if not untried
+            # Keep exploring while tools remain to try OR the KG still has unvisited leads. Only the
+            # hard stale cap can override an open frontier, so the engagement cannot spin forever.
+            drain = (not untried and not open_leads) or (self._no_progress_streak >= hard_cap)
+            reason = ("frontier empty & all tools tried" if (not untried and not open_leads)
                       else f"stale cap {hard_cap} reached")
         else:
             drain = self._no_progress_streak >= self.settings.stagnation_turns

@@ -28,11 +28,15 @@ backend:
   # stderr so it never pollutes the stdout we parse. --no-error hide request errors, -k skip TLS
   # verify, -t 50 threads. gobuster's default negative status is 404 (the "Negative Status codes"
   # banner), which is exactly what a classic server like IIS returns for missing paths.
+  # -b "301,302,404" blacklists the redirect + not-found codes. Many apps soft-404 by REDIRECTING
+  # missing paths (e.g. 2million.htb: /<random> => 301 -> /404); gobuster's wildcard check then
+  # aborts with "the server returns a status code that matches ... for non existing urls." Blacklisting
+  # 301/302/404 means those catch-all responses are ignored, so real 200/401/403 paths still surface
+  # and gobuster stops hard-erroring. (ffuf's -ac handles this automatically — gobuster needs the hint.)
   # NOTE: no --wildcard flag. Newer gobuster (3.5+) removed it ("flag provided but not defined:
   # -wildcard"), so passing it hard-errors the whole run. For a true single-page app that 200s
-  # every path, gobuster still aborts with "the server returns a status code that matches ..." —
-  # use ffuf (-ac auto-calibration) there instead. On ordinary servers the gobuster_text parser
-  # drops the dominant catch-all baseline (status+size), keeping only genuinely distinct paths.
+  # every path, gobuster still aborts — use ffuf (-ac auto-calibration) there instead. On ordinary
+  # servers the gobuster_text parser drops the dominant catch-all baseline, keeping distinct paths.
   argv_template:
     - "dir"
     - "-u"
@@ -41,17 +45,23 @@ backend:
     - "{http_host_header}"
     - "-w"
     - "{wordlist}"
+    - "-b"
+    - "301,302,404"
     - "-x"
-    - "aspx,asp,php,txt,bak,config,zip"
+    - "php,txt,config,bak"
     - "-q"
     - "--no-error"
     - "-k"
     - "-t"
-    - "50"
+    - "{threads}"
   arguments:
     target: {type: target, required: true}
   output_parser: gobuster_text
-  timeout_s: 1200
+  # gobuster has no --maxtime, so this subprocess cap IS its wall-clock bound. It streams hits as it
+  # finds them, and the executor keeps that partial output when the cap is hit — so a big-wordlist
+  # run returns what it found in ~5 min instead of grinding for 10+. Trimmed the extension list
+  # (7 -> 4) to cut the request count; raise CAPIS_SCAN_THREADS for more concurrency over the VPN.
+  timeout_s: 300
 guidance: |
   Use after a web/HTTP service is known open, to brute-force its paths and endpoints. Each
   discovered path becomes its own finding with its HTTP status. Target the host:port of the web

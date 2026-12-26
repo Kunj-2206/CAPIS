@@ -68,7 +68,24 @@ class HostedModelDecider:
             "findings": list(getattr(context, "findings", ())),
             "history": list(getattr(context, "history", ())),
             "service_coverage": list(getattr(context, "service_coverage", ())),
+            # the relational state: values held (assets) and things that consume a value (sinks).
+            # A secret asset's literal value is stripped here — the model sees only its @ref and
+            # label; the orchestrator substitutes the real value at execution.
+            "assets": [self._safe_asset(a) for a in getattr(context, "assets", ())],
+            "sinks": list(getattr(context, "sinks", ())),
+            # the exploration frontier: discovered leads not yet pursued (don't stop while non-empty)
+            "frontier": list(getattr(context, "frontier", ())),
+            # churn-aware progress read: breadth is not chain advance; which axes are spent
+            "productivity": dict(getattr(context, "productivity", {}) or {}),
         }
+
+    @staticmethod
+    def _safe_asset(a):
+        """Hide a secret asset's literal value from the model prompt (keep its id + label so it can
+        still reference it by @id). Non-secret assets pass through unchanged."""
+        if isinstance(a, dict) and a.get("secret") and "value" in a:
+            return {k: v for k, v in a.items() if k != "value"}
+        return a
 
     @staticmethod
     def _eligible_ids(context) -> set:

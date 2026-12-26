@@ -40,6 +40,22 @@ def _cm(kg, refs=None, queue=None, coverage=None, **kw):
                           coverage=coverage, **kw)
 
 
+def test_content_findings_get_a_larger_detail_budget():
+    """A fetched JS/API body (web_content / http_response) must reach the model with enough detail
+    to reason over — far more than the compact 300-char budget ordinary findings get."""
+    from capis.tools.parsers import _finding_subject
+    kg = KnowledgeGraph()
+    kg.observe_service("10.0.0.50", 80, product="http")
+    subj = _finding_subject(kg, "10.0.0.50", 80)
+    kg.observe_finding(subj, vuln_class="web_content", detail="J" * 1200, severity="info",
+                       title="Content javascript: /js/inviteapi.min.js")
+    kg.observe_finding(subj, vuln_class="nmap_http_headers", detail="H" * 1200, severity="info",
+                       title="header")
+    by_class = {f["vuln_class"]: f for f in _cm(kg).assemble("enumeration").findings}
+    assert len(by_class["web_content"]["detail"]) > 300        # content: readable
+    assert len(by_class["nmap_http_headers"]["detail"]) == 300  # ordinary: compact
+
+
 def test_recon_phase_surfaces_only_recon_tools():
     cm = _cm(KnowledgeGraph())
     ctx = cm.assemble("recon")

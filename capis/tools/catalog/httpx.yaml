@@ -20,10 +20,15 @@ requires: ["service"]
 produces: ["finding"]
 backend:
   kind: subprocess
-  binary: httpx
-  # {target_url} is built from the scope-validated target (+ port). -json machine output (all
-  # default probes included), plus explicit status/title/tech/web-server probes; -silent clean.
-  # Needs a recent httpx that accepts -u (ProjectDiscovery httpx, not the Python httpx library).
+  binary: httpx-pd
+  # BINARY IS DELIBERATELY "httpx-pd", NOT "httpx". On most systems (esp. Windows with the engagement
+  # venv) a bare `httpx` on PATH is the *Python* httpx HTTP-client library, whose CLI rejects these
+  # flags and exits 1 ("httpx exited 1: (no stderr)") — wasting an exploration step every run. By
+  # requiring `httpx-pd`, the preflight's shutil.which() hides this tool UNLESS ProjectDiscovery's
+  # httpx is installed under that name (symlink/copy pdtm's httpx to httpx-pd to enable it). nmap
+  # http_enum + service_scan already cover fingerprinting, so nothing is lost when it stays hidden.
+  # {target_url} is built from the scope-validated target (+ port). -json machine output plus
+  # explicit status/title/tech/web-server probes; -silent clean.
   argv_template:
     - "-u"
     - "{target_url}"

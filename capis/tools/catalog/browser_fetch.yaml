@@ -1,0 +1,60 @@
+tool_id: browser_fetch
+risk_class: enumeration
+best_for: >
+  READ a page the way a browser sees it — after its JavaScript runs. Use when plain http_fetch
+  returns an empty shell, a loader, or a page whose real content/forms/links are built client-side
+description: >
+  Layer-4 governed browser READ. http_fetch reads raw HTTP; this renders the page in a real headless
+  browser (running its JavaScript) and extracts the RESULTING DOM: title, visible text, forms (action
+  / method / field names), links, referenced endpoints, and the XHR/fetch URLs the page actually
+  requested. That surfaces the true attack surface of a client-rendered app (an SPA, a JS-wired login
+  or invite flow) that raw HTTP cannot see. Containment is structural: the browser navigates the
+  target hostname pinned (via the browser's host-resolver) to the engagement's SCOPE-VERIFIED IP, so
+  it can only ever connect to the authorized host (no DNS rebinding), and a request router aborts any
+  request to a different host (third-party/CDN loads, off-host redirects). Read-only enumeration — it
+  renders and reads; it does not submit forms or click (that is browser_action). Requires Playwright
+  on the executor host; where it is not installed the tool is hidden by the preflight.
+profile:
+  use_when: >
+    a web page's real content or forms are built by JavaScript, so http_fetch shows an empty/loader
+    page; you need the RENDERED DOM, the forms, and the client-side API calls to decide the next move
+  how: >
+    one headless render of the scope-pinned URL, then extracts rendered title/text/forms/links/
+    endpoints + observed XHR; read-only; enumeration-class
+  strengths: >
+    sees client-rendered content and JS-built forms/links that raw HTTP misses; captures the API
+    calls the page makes; scope-pinned at the DNS layer; cookie NAMES only
+  limits: >
+    needs Playwright + a browser installed; one page per call (set arguments.path); read-only — use
+    browser_action to interact; heavier/slower than http_fetch, so prefer http_fetch for raw HTTP
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  preflight_import: playwright
+  # Runs the Layer-4 browser script by path ({browser_bin}); standalone, no capis/pydantic import.
+  # {browser_url} is http://<hostname>[:port][/path] (set arguments.path for a specific page);
+  # {browser_resolve_ip} pins that hostname to the scope-verified IP at the DNS layer so navigation
+  # can't leave scope. Read-only: no actions file, no stored session.
+  argv_template:
+    - "{browser_bin}"
+    - "--mode"
+    - "read"
+    - "--url"
+    - "{browser_url}"
+    - "--resolve"
+    - "{browser_resolve_ip}"
+    - "--max-bytes"
+    - "8000"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: browser_content_json
+  timeout_s: 90
+guidance: |
+  Use to READ a JavaScript-rendered page when http_fetch is not enough — point it at the exact page
+  with arguments.path (e.g. /login, /dashboard, /invite). It returns the RENDERED title/text, the
+  forms (with their field names and the action URL), the links, referenced endpoints, and the API
+  calls the page made — reason over those to decide the next step (fetch an API it calls, or drive a
+  form with browser_action). Read-only; it renders and reads but never submits. If http_fetch already
+  gave you the content, prefer it — this is the heavier tool for client-rendered apps.

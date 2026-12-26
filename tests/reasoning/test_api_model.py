@@ -11,7 +11,20 @@ import pytest
 from capis.common.types import ProposedAction
 from capis.reasoning.api_model import (
     AnthropicProvider, ModelConfigError, OpenAIProvider, build_api_model, _extract_json,
+    _render_user,
 )
+
+
+def test_prompt_wires_the_read_act_rechain_loop():
+    """The decide->act->re-decide loop must be stated in the prompt, or the model never uses the
+    fetch/act tools in sequence."""
+    text = _render_user({"phase": "enumeration", "eligible_tools": [], "findings": [],
+                         "history": [], "targets": {}})
+    assert "READ CONTENT BEFORE ACTING" in text and "http_fetch" in text
+    assert "ACT ON WHAT YOU READ" in text and "http_request" in text
+    assert "CHAIN, DON'T STOP EARLY" in text
+    # it tells the model the request-composition shape
+    assert '"method"' in text and '"path"' in text and '"body"' in text
 
 ELIGIBLE = [
     {"tool_id": "tcp_scan", "risk_class": "recon", "description": "port scan",

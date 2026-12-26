@@ -1,0 +1,12 @@
+# Synthetic fixture for tests and examples/engagement_run.py only.
+engagement_id: offline
+client_name: Simulation
+authorized_by: offline-test
+allowlist:
+  - value: 10.0.0.0/24
+  - value: 10.0.1.10
+    ports: ["443"]
+  - value: app.lab.example
+    ports: ["443"]
+budgets:
+  max_cost_usd: 0

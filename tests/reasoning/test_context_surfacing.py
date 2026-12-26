@@ -59,3 +59,46 @@ def test_history_is_bounded():
     ctx = cm.assemble("enumeration")
     assert len(ctx.history) <= 60                           # capped, newest kept
     assert ctx.history[-1]["tool_id"] == "t199"
+
+
+def test_recent_strong_signals_survive_the_cap_over_stale_noise():
+    # Reproduces run 4c136195: a long engagement piles up 100+ notable enumeration findings, and the
+    # LATE-breaking escalation + the actual command output land last. Under the old oldest-first
+    # truncate they were culled out of the model's window; the model then "saw no command execution"
+    # while holding uid=www-data one finding away. Ranking by signal + recency must keep them.
+    kg = KnowledgeGraph(); kg.observe_service("10.0.0.139", 80, product="nginx")
+    sid = kg.service_node_id("10.0.0.139", 80)
+    for i in range(120):                                   # oldest-first enumeration noise (all notable: 'admin')
+        kg.observe_finding(sid, vuln_class="web_endpoint", severity="info",
+                           detail=f"referenced in GET /api/v1 response: /api/v1/admin/thing{i}",
+                           title=f"Endpoint lead {i}")
+    kg.observe_finding(sid, vuln_class="breakthrough", severity="info",
+                       detail="PUT settings echoed is_admin=1", title="breakthrough")
+    kg.observe_finding(sid, vuln_class="response_variance", severity="info",
+                       detail="POST /api/v1/admin/vpn/generate returned a DIFFERENT-sized response "
+                              "(54 bytes) than earlier calls ([8001] bytes). Its output changed with your input",
+                       title="response variance")
+    kg.observe_finding(sid, vuln_class="http_response", severity="info",
+                       detail="POST http://10.0.0.139:80/api/v1/admin/vpn/generate -> 200 | len 54 | "
+                              "sent POST json fields=['username'] || body: uid=33(www-data) gid=33(www-data) groups=33(www-data)",
+                       title="POST /admin/vpn/generate [200]")
+    view = _cm(kg).assemble("exploit").findings
+    assert len(view) == 30                                 # still capped
+    uid = [f for f in view if "uid=33(www-data)" in f["detail"]]
+    assert uid, "the just-returned command output must survive the cap (the whole bug)"
+    assert any(f["vuln_class"] == "response_variance" for f in view)
+    assert any(f["vuln_class"] == "breakthrough" for f in view)
+    # the capability signals outrank stale endpoint noise, not the other way round
+    classes = [f["vuln_class"] for f in view[:3]]
+    assert "web_endpoint" not in classes
+
+
+def test_duplicate_findings_are_collapsed_keeping_one():
+    kg = KnowledgeGraph(); kg.observe_service("10.0.0.139", 80, product="nginx")
+    sid = kg.service_node_id("10.0.0.139", 80)
+    for _ in range(3):                                     # three identical command-output responses
+        kg.observe_finding(sid, vuln_class="http_response", severity="info",
+                           detail="POST /x -> 200 | len 54 || body: uid=33(www-data)", title="POST /x [200]")
+    view = _cm(kg).assemble("exploit").findings
+    dupes = [f for f in view if "uid=33(www-data)" in f["detail"]]
+    assert len(dupes) == 1                                 # collapsed to one, not three slots

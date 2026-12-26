@@ -1,0 +1,13 @@
+sales
+info
+support
+it
+hr
+helpdesk
+admin
+marketing
+careers
+contact
+web
+svc-web
+svc-sql

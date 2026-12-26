@@ -1,0 +1,72 @@
+tool_id: local_enum
+risk_class: exploit
+best_for: >
+  stand on a gained foothold and look around — one call that runs a READ-ONLY local-recon battery
+  (who am I, what can I run, what users exist, what's readable, what listens, kernel/OS) and turns
+  the output into facts: privilege, sudo rights, SUID binaries, credential-bearing files, privesc leads
+description: >
+  Layer-5 read-only local enumeration over a FOOTHOLD. Once the engagement holds execution on a host
+  (an injection point, or SSH), this is the analogue of nmap's enumeration scripts for the host you
+  now stand on: it runs a fixed set of SAFE, read-only recon commands over the same channels as
+  host_exec (ssh or a web injection point) and returns their output for the parser to turn into
+  FACTS — the foothold's privilege (id), sudo rights (sudo -l), local users (/etc/passwd), SUID
+  binaries, readable config/.env files (a common source of reusable credentials), local services,
+  scheduled jobs, kernel/OS version and mail hints (privilege-escalation leads). It is GENERAL: the
+  command list is ordinary local reconnaissance, it names no box and reads no exploit, and it changes
+  nothing. The model decides when to run it and what to do with the facts. EXPLOIT-class, approval-gated.
+profile:
+  use_when: >
+    you have just gained a foothold (code execution or SSH) and want the host's facts before acting —
+    your privilege, what you can read, where credentials might live, what could escalate you
+  how: >
+    one call runs a read-only recon battery over channel=ssh or channel=web (same transport as
+    host_exec); the parser records users, privilege, sudo rights, SUID, cred-bearing files, services
+  strengths: >
+    one-call situational awareness on a foothold; surfaces harvested credentials for reuse and privesc
+    leads as facts; read-only (no writes, no exploits); stdlib (+optional paramiko)
+  limits: >
+    needs a foothold first; SSH password auth needs paramiko or sshpass (else a key); the battery is
+    deliberately general — the model follows up on the specific facts it surfaces with host_exec
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  # Same channel plumbing as host_exec, minus the model command (local_enum runs its own read-only
+  # battery). {exec_channel} is allowlist-checked; SSH uses {ssh_host}(scope-fixed)/{ssh_user}/
+  # {exec_cred_file}; WEB uses {target_url}/{method}/{inject_template_file}/{session_file}.
+  argv_template:
+    - "{local_enum}"
+    - "--channel"
+    - "{exec_channel}"
+    - "--ssh-host"
+    - "{ssh_host}"
+    - "--ssh-user"
+    - "{ssh_user}"
+    - "--cred-file"
+    - "{exec_cred_file}"
+    - "--inject-url"
+    - "{target_url}"
+    - "--inject-method"
+    - "{method}"
+    - "--inject-template-file"
+    - "{inject_template_file}"
+    - "--host-header"
+    - "{http_host_header}"
+    - "--session-file"
+    - "{session_file}"
+    - "--timeout"
+    - "25"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: local_enum_json
+  timeout_s: 180
+guidance: |
+  Use this the moment you gain a foothold, to get the host's facts in one call. Set action.arguments:
+    - channel: "ssh" (you logged in) or "web" (you have a command-injection point)
+    - for ssh: ssh_user + cred (a password by @ref, or a key path)
+    - for web: path + method + inject_template (with __CMD__ where each recon command is placed)
+  It reports your privilege, sudo rights, users, SUID binaries, readable config/.env files (a common
+  source of credentials to REUSE on other services), local services, scheduled jobs, and kernel/OS
+  version. Read the facts, then act: reuse a harvested credential with host_exec channel=ssh, or
+  follow a privilege-escalation lead. Read-only; EXPLOIT-class and approval-gated.

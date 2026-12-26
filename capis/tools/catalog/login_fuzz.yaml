@@ -32,14 +32,16 @@ produces: ["identity", "finding"]
 backend:
   kind: subprocess
   binary: python
-  # Runs the dynamic probe. {target_url} is the scope-verified http://<ip>[:port][/path] (the model
+  # Runs the dynamic probe as a standalone stdlib script: {login_probe} is the absolute path to
+  # login_probe.py, invoked directly (python <path>) rather than `-m capis.tools.login_probe`, so
+  # the subprocess never imports the capis package / pydantic (which crashed it before).
+  # {target_url} is the scope-verified http://<ip>[:port][/path] (the model
   # can set arguments.path to point at a known login page; the probe also auto-tries common login
   # paths on the SAME host). {userlist} = CAPIS_USERLIST or the packaged fallback. The probe keeps
   # every request on the in-scope host and submits only a known-WRONG password. Output is ffuf-shaped
   # JSON ({"results":[...]} + the discovered form) read by the ffuf_login parser.
   argv_template:
-    - "-m"
-    - "capis.tools.login_probe"
+    - "{login_probe}"
     - "{target_url}"
     - "--userlist"
     - "{userlist}"

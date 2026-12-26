@@ -102,7 +102,8 @@ def render_playbook(phase: str, discovered_services: list, in_scope_targets: lis
     header = ("RECOMMENDED TOOLS per discovered service for phase '%s' — ranked by what has "
               "actually worked on this kind of target; pick the best-fitting tool you have NOT "
               "yet run (you may pick any eligible tool, this is guidance):" % phase) if ledger \
-        else ("PLAYBOOK — phase '%s' (pick the NEXT tool you have not run for each service):" % phase)
+        else ("PLAYBOOK — phase '%s': CANDIDATE tools per service (priority hint, not a required "
+              "order — pick the best-fitting one you have not run, or follow a finding):" % phase)
     lines.append(header)
 
     for svc in discovered_services:
@@ -135,7 +136,7 @@ def render_playbook(phase: str, discovered_services: list, in_scope_targets: lis
         else:
             label = cat if not svc.get("service") else f"{svc.get('service')} -> {cat}"
             tools = ", ".join(chain) if chain else "(no tools for this service in this phase; skip)"
-            lines.append(f"  {endpoint} [{label}] -> {tools}")
+            lines.append(f"  {endpoint} [{label}] candidates: {tools}")
 
     rules = pb.get("rules") or []
     if rules:

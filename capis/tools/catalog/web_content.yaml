@@ -27,6 +27,8 @@ backend:
     - "-sT"
     - "-Pn"
     - "-T4"
+    - "--host-timeout"
+    - "150s"
     - "-p"
     - "{ports}"
     - "--script"

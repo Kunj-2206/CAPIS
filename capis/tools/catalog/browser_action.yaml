@@ -1,0 +1,84 @@
+tool_id: browser_action
+risk_class: exploit
+best_for: >
+  DRIVE a web UI the way a user would — fill fields, click, submit, step through a multi-page flow —
+  when the app's behaviour is wired by JavaScript and a raw http_request cannot reproduce it
+description: >
+  Layer-4 governed browser ACT. http_request sends one raw HTTP request; this drives the real
+  rendered UI: the model supplies a list of STRUCTURED steps (fill / click / submit / select / press /
+  check / wait / goto) and the browser performs them in order, carrying a real browser session
+  (cookies + localStorage) across calls. That expresses the client-side flows a raw request cannot —
+  a JS-validated registration, a multi-step wizard, a login whose token is set by script. The steps
+  are a FIXED, allowlisted vocabulary: the model never supplies JavaScript or code, only which field
+  to fill and which element to click, so this is a governed primitive, not a code-execution hole.
+  Containment is structural and identical to browser_fetch: the target hostname is pinned to the
+  engagement's SCOPE-VERIFIED IP at the DNS layer, a request router aborts any off-host request, and a
+  goto to another host is refused. Only cookie NAMES are recorded, never values. EXPLOIT-class and
+  APPROVAL-GATED: every call is operator-approved and runs through the sealed-lab executor, because it
+  changes server/app state. Requires Playwright on the executor host; hidden by the preflight where it
+  is not installed.
+profile:
+  use_when: >
+    you need to DO something through a JS-driven UI that http_request can't reproduce — submit a
+    client-validated form, drive a multi-step flow, log in where script sets the session, then reuse
+    that browser session on the next call
+  how: >
+    one ordered list of structured steps (fill/click/submit/...) against the scope-pinned page, with
+    a persistent browser session across calls; exploit-class, approval-gated
+  strengths: >
+    reproduces client-side flows raw HTTP can't; stateful real browser session; scope-pinned at DNS +
+    request-router; structured verbs only (no model JS); cookie NAMES only
+  limits: >
+    needs Playwright + a browser; the model must compose correct steps (arguments.actions) with valid
+    selectors/field names; heavier than http_request — prefer http_request for a plain API call
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  preflight_import: playwright
+  # Exploit-class: runs via the sealed-lab executor AFTER human approval. {browser_url} +
+  # {browser_resolve_ip} pin the scope-verified host (same as browser_fetch). {browser_actions_file}
+  # carries the model's structured steps (arguments.actions — a JSON list of {op, selector/name,
+  # value}) in a temp file after verb-allowlist validation; {browser_storage_file} is a per-host
+  # browser storage-state so a sequence of calls shares one real session.
+  argv_template:
+    - "{browser_bin}"
+    - "--mode"
+    - "act"
+    - "--url"
+    - "{browser_url}"
+    - "--resolve"
+    - "{browser_resolve_ip}"
+    - "--actions-file"
+    - "{browser_actions_file}"
+    - "--storage-file"
+    - "{browser_storage_file}"
+    - "--step-timeout"
+    - "{browser_step_timeout}"
+    - "--max-bytes"
+    - "8000"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: browser_action_json
+  # headroom for a real multi-step flow over VPN; a wrong selector now fails fast (step-timeout)
+  # instead of burning the whole budget, so this cap is reached only by a genuinely long flow.
+  timeout_s: 240
+guidance: |
+  The model's browser HANDS. Compose the flow in arguments.actions as a JSON list of steps, run in
+  order against the page at arguments.path:
+    - {"op":"fill","name":"<field name or selector>","value":"<text>"}
+    - {"op":"submit"}   # submit the form — PREFERRED over guessing a button selector
+    - {"op":"click","selector":"<css/text selector>"}   # only when you need a specific non-submit control
+    - also: select (value), check / uncheck, press (value=key, e.g. Enter), wait (value=ms),
+      goto (value=/path on the SAME host)
+  Fill ONLY fields the surfaced form actually lists (e.g. a login form may take email+password, not
+  username) — a step against a field the page does not have is skipped, not retried.
+  'name' may be a bare field name (becomes [name="..."]) or a full selector. To send a form (log in,
+  register, …) use {"op":"submit"} after the fills — it finds the form's submit control (or submits
+  the form directly) so you do NOT need to know the button's selector; a guessed button like
+  button[type=submit] often does not match and the click times out. Only these verbs are allowed —
+  never JavaScript. Cookies/localStorage persist across calls, so log in with one call then reuse the
+  session on the next. Read the returned rendered DOM + any endpoints it reveals, then
+  decide the next step. Use this only when a raw http_request cannot reproduce the flow. EXPLOIT-class:
+  every call is approval-gated and runs through the sealed-lab executor.

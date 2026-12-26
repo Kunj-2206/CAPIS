@@ -59,8 +59,37 @@ _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 # (e.g. an IIS site that 302-redirects bare-IP requests to its canonical hostname) serves its REAL
 # content instead of a redirect — without which ffuf/gobuster see only identical redirects and find
 # nothing. (When the target is already an IP it is a harmless no-op.)
+# {login_probe} is the absolute path to capis/tools/login_probe.py, so login_fuzz can run it as a
+# standalone stdlib script (python <path>) instead of `python -m capis.tools.login_probe` — the -m
+# form imports the whole capis package (which needs pydantic) in a subprocess interpreter that may
+# not have it, and that was crashing login_fuzz with ModuleNotFoundError.
+# {content_fetch} / {http_action} are absolute paths to the stdlib Layer-1/Layer-3 scripts, run
+# standalone (no package/pydantic import in the subprocess), same pattern as {login_probe}.
+# Layer 3 (the generic HTTP primitive) also derives: {method} (allowlisted HTTP verb),
+# {request_body_file} / {request_headers_file} (model-composed body/headers written to temp files,
+# never on the argv), and {session_file} (per-host cookie jar for stateful sequences).
+# {transform_bin} is the absolute path to capis/tools/transform.py (the stdlib Layer-2 general
+# transform/decoder), run standalone like the other scripts. {transform_input_file} carries the
+# model-supplied value to transform (arguments.data) in a temp file, so arbitrary content never
+# rides the command line (option-injection safe). Neither contacts the target.
+# Layer 4 (the governed browser primitive) derives: {browser_bin} (path to browser_probe.py);
+# {browser_url} (http://<hostname-or-ip>[:port][/path] from the model's target, so a name-based
+# vhost serves its real content); {browser_resolve_ip} (the SCOPE-VERIFIED IP the browser pins that
+# hostname to at the DNS layer, closing the rebinding window); {browser_actions_file} (the
+# model-composed structured UI steps — fill/click/submit/... — written to a temp file, never on the
+# argv); {browser_storage_file} (a per-host browser storage-state file so a sequence of
+# browser_action calls shares cookies/localStorage).
 _DERIVED_PLACEHOLDERS = {"target_url", "wordlist", "target_fuzz", "report_json", "vhost_wordlist",
-                         "target_root", "vhost_header", "http_host_header", "userlist"}
+                         "target_root", "vhost_header", "http_host_header", "userlist", "login_probe",
+                         "content_fetch", "http_action", "method", "request_body_file",
+                         "request_headers_file", "session_file", "transform_bin",
+                         "transform_input_file", "browser_bin", "browser_url", "browser_resolve_ip",
+                         "browser_actions_file", "browser_storage_file", "browser_step_timeout",
+                         # tunable scan concurrency / time cap (env CAPIS_SCAN_THREADS / CAPIS_FUZZ_MAXTIME)
+                         "threads", "fuzz_maxtime",
+                         # Layer 5 — governed post-foothold command + read-only local enumeration
+                         "host_exec", "local_enum", "exec_channel", "exec_command_file",
+                         "ssh_host", "ssh_user", "exec_cred_file", "inject_template_file"}
 # the only argument types the executor knows how to validate/sanitise
 _ARG_TYPES = {"target", "port_spec", "hostname", "string_safe"}
 
@@ -94,6 +123,12 @@ class SubprocessBackend(BaseModel):
     arguments: dict[str, ArgSpec] = Field(default_factory=dict)
     output_parser: str = "raw"
     timeout_s: int = Field(default=300, ge=1)
+    # Optional Python module this tool needs at runtime (e.g. "playwright"). When set, the preflight
+    # treats the tool as UNAVAILABLE on a host where the module can't be imported — even though its
+    # binary (python) is present — so the model is never shown a tool whose dependency is missing.
+    # This keeps the single cross-platform catalog adapting to each host (same idea as hiding a tool
+    # whose binary isn't installed), per the engagement rule "don't assume tools are present".
+    preflight_import: Optional[str] = None
 
     @model_validator(mode="after")
     def _placeholders_are_declared(self) -> "SubprocessBackend":

@@ -71,7 +71,8 @@ def test_ffuf_vhost_parser_drops_baseline():
 def test_extension_fuzzing_configured():
     reg = ToolRegistry.default()
     assert ".aspx,.asp,.txt,.config" in reg.get("ffuf").backend.argv_template
-    assert "aspx,asp,php,txt,bak,config,zip" in reg.get("gobuster").backend.argv_template
+    # gobuster's extension list is trimmed (7 -> 4) to cut the request count / runtime
+    assert "php,txt,config,bak" in reg.get("gobuster").backend.argv_template
 
 
 def test_web_tools_send_host_header():
@@ -138,6 +139,72 @@ def test_vhost_header_refuses_bare_ip():
         _exec()._derive_vhost_header(act)
 
 
+# ---- Layer 3: http_request — the governed generic HTTP primitive (the agent's hands) ----
+
+def test_http_request_is_governed_action_tool():
+    d = ToolRegistry.default().get("http_request")
+    assert d.risk_class.value == "exploit"                 # approval-gated, sealed-lab executor
+    assert d.backend.binary == "python"
+    argv = d.backend.argv_template
+    assert "{http_action}" in argv and "{method}" in argv
+    assert "{request_body_file}" in argv and "{request_headers_file}" in argv
+    assert "{session_file}" in argv                        # stateful across calls
+    assert d.backend.output_parser == "http_action_json"
+
+
+def _hr_action(**args):
+    return ProposedAction("http_request", "10.0.0.139", port=80, arguments=args)
+
+
+def test_http_request_method_allowlisted_and_upcased():
+    be = ToolRegistry.default().get("http_request").backend
+    argv = _exec()._build_argv(be, _hr_action(method="post", path="/x"), "10.0.0.139")
+    assert "POST" in argv                                  # lower-case accepted, upper-cased
+    with pytest.raises(ScannerError):
+        _exec()._build_argv(be, _hr_action(method="TRACE"), "10.0.0.139")   # not allowlisted
+
+
+def test_http_request_body_and_headers_go_to_temp_files_host_stripped():
+    be = ToolRegistry.default().get("http_request").backend
+    act = _hr_action(method="POST", path="/login",
+                     headers={"Content-Type": "application/json", "Host": "evil.example"},
+                     body='{"u":"admin"}')
+    argv = _exec()._build_argv(be, act, "10.0.0.139")
+    body_file = next(t for t in argv if "capis_req_body" in t)
+    hdr_file = next(t for t in argv if "capis_req_headers" in t)
+    assert Path(body_file).read_text() == '{"u":"admin"}'  # arbitrary body, not on the argv
+    hdrs = json.loads(Path(hdr_file).read_text())
+    assert hdrs == {"Content-Type": "application/json"}    # Host stripped — scope stays fixed
+
+
+def test_http_request_rejects_non_json_headers():
+    be = ToolRegistry.default().get("http_request").backend
+    with pytest.raises(ScannerError, match="JSON object"):
+        _exec()._build_argv(be, _hr_action(method="GET", headers="not json"), "10.0.0.139")
+
+
+def test_http_action_json_parser_records_response_session_and_leads():
+    kg = KnowledgeGraph()
+    doc = json.dumps({
+        "method": "GET", "url": "/api/v1/secret", "status": 200,
+        "content_type": "application/json", "set_cookie": [], "session_cookies": ["SESSION"],
+        "body_excerpt": '{"flag":"HTB{x}","ref":"/api/v1/admin"}',
+    })
+    ParserRegistry.default().parse("http_action_json", doc, target="2million.htb", port=80, kg=kg)
+    titles = {f.title for f in kg.findings()}
+    classes = {f.vuln_class for f in kg.findings()}
+    assert "GET /api/v1/secret [200]" in titles            # the response is readable in the KG
+    assert "http_response" in classes and "session_state" in classes
+    assert "Endpoint lead: /api/v1/admin" in titles        # response reference -> new lead
+    # cookie VALUE never stored — only names
+    assert all("abc123" not in (f.detail or "") for f in kg.findings())
+
+
+def test_http_action_path_derivation_points_at_script():
+    from capis.tools.scanner_executor import _HTTP_ACTION_PATH
+    assert _HTTP_ACTION_PATH.name == "http_action.py" and _HTTP_ACTION_PATH.is_file()
+
+
 # ---- login_fuzz: exploit-class, DYNAMIC (no saved request file) ----
 
 def test_login_fuzz_is_dynamic_exploit_tool():
@@ -145,9 +212,16 @@ def test_login_fuzz_is_dynamic_exploit_tool():
     assert d.risk_class.value == "exploit"                 # approval-gated, sealed-lab executor
     assert d.backend.binary == "python"
     argv = d.backend.argv_template
-    assert "capis.tools.login_probe" in argv               # dynamic probe, not a saved req file
+    # runs the probe by PATH ({login_probe}), not `-m capis.tools.login_probe` — the -m form
+    # imported the capis package (pydantic) in a subprocess that lacked it and crashed.
+    assert "{login_probe}" in argv and "-m" not in argv
     assert "{target_url}" in argv and "{userlist}" in argv
     assert d.backend.output_parser == "ffuf_login"
+
+
+def test_login_probe_path_derivation_points_at_script():
+    from capis.tools.scanner_executor import _LOGIN_PROBE_PATH
+    assert _LOGIN_PROBE_PATH.name == "login_probe.py" and _LOGIN_PROBE_PATH.is_file()
 
 
 def test_login_fuzz_has_no_saved_request_seam():
@@ -195,6 +269,60 @@ def test_login_probe_no_password_form_returns_none():
     from capis.tools.login_probe import _FormParser, _pick_login_form
     p = _FormParser(); p.feed("<form><input name='q' type='text'></form>"); p.close()
     assert _pick_login_form(p.forms) is None
+
+
+# ---- Layer 1: http_fetch — content into the KG ----
+
+def test_http_fetch_is_content_tool():
+    d = ToolRegistry.default().get("http_fetch")
+    assert d.risk_class.value == "enumeration"              # read-only GET
+    assert d.backend.binary == "python"
+    argv = d.backend.argv_template
+    assert "{content_fetch}" in argv and "-m" not in argv   # runs the stdlib script by path
+    assert "{target_url}" in argv and "{http_host_header}" in argv
+    assert d.backend.output_parser == "content_json"
+
+
+def test_content_fetch_extracts_referenced_endpoints():
+    """The chaining seed: a JS body naming /api/... must surface those paths as leads, and skip
+    static assets."""
+    from capis.tools.content_fetch import _extract
+    js = ("fetch('/api/v1/invite/verify');var u='/api/v1/invite/generate';"
+          "img.src='/static/logo.png';link='/css/app.css';// token=BEARER_x")
+    out = _extract("javascript", js)
+    assert "/api/v1/invite/verify" in out["endpoints"]
+    assert "/api/v1/invite/generate" in out["endpoints"]
+    assert "/static/logo.png" not in out["endpoints"]       # static asset filtered
+    assert "/css/app.css" not in out["endpoints"]
+    assert any("token" in s.lower() for s in out["interesting"])
+
+
+def test_content_json_stores_content_and_leads():
+    kg = KnowledgeGraph()
+    doc = json.dumps({
+        "url": "/js/inviteapi.min.js", "kind": "javascript", "status": 200,
+        "comments": ["TODO remove debug cred"], "interesting": ["url:'/api/v1/invite/verify'"],
+        "endpoints": ["/api/v1/invite/verify", "/api/v1/invite/generate", "/"],
+        "body_excerpt": "function makeInviteCode(){...}",
+    })
+    ParserRegistry.default().parse("content_json", doc, target="2million.htb", port=80, kg=kg)
+    titles = {f.title for f in kg.findings()}
+    assert "Content javascript: /js/inviteapi.min.js" in titles      # the body is in the KG
+    assert "Endpoint lead: /api/v1/invite/verify" in titles          # referenced path = a lead
+    assert "Endpoint lead: /api/v1/invite/generate" in titles
+    assert not any(t.endswith(": /") for t in titles)                # bare root skipped
+
+
+def test_content_findings_are_surfaced_to_model():
+    """web_content + endpoint leads must be flagged notable so the model actually sees the content."""
+    from capis.reasoning.context_manager import _is_notable
+    assert _is_notable("web_content", "info", "body: function makeInvite()")
+    assert _is_notable("web_endpoint", "info", "referenced in x: /api/v1/invite/verify")
+
+
+def test_content_fetch_path_derivation_points_at_script():
+    from capis.tools.scanner_executor import _CONTENT_FETCH_PATH
+    assert _CONTENT_FETCH_PATH.name == "content_fetch.py" and _CONTENT_FETCH_PATH.is_file()
 
 
 def test_login_probe_action_forced_onto_in_scope_host():

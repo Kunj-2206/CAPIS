@@ -1,0 +1,76 @@
+tool_id: http_request
+risk_class: exploit
+best_for: >
+  the agent's HANDS — send ONE HTTP request the model composed (method / path / headers / body)
+  to the in-scope target, carrying a session across calls: call an API, forge an invite, register,
+  submit a login, follow a multi-step app workflow
+description: >
+  Layer-3 governed generic HTTP primitive. Layer 1 (http_fetch) lets the model READ an endpoint;
+  this lets it ACT on what it read. The model supplies the method, path, headers and body; CAPIS
+  sends exactly that request to the SCOPE-VERIFIED host and records the response. Containment is
+  structural: the host is fixed to the authorized target and its hostname forced into the Host
+  header (a model-supplied Host is ignored), the method is checked against a fixed allowlist, the
+  body/headers travel in temp files (never on the command line, so nothing can be mis-read as a
+  flag), and redirects are NOT followed. Cookies persist per host, so a sequence of calls builds a
+  real session (login -> cookie -> authed request -> escalate). This is the primitive that turns
+  "the model decided to forge an invite code and register" into an actual, governed action — the
+  model composes the request, the gateway authorizes it, the tool sends it. EXPLOIT-class and
+  APPROVAL-GATED: every call is operator-approved and runs through the sealed-lab executor, because
+  it can change server state. The response body + any session cookie NAMES are written to the KG
+  (never cookie values or secrets).
+profile:
+  use_when: >
+    the model needs to DO something over HTTP that no fixed scanner covers — call a discovered API,
+    submit a form, forge/redeem an invite, register, drive a multi-step flow, re-use a session
+  how: >
+    one model-composed request (method/path/headers/body) to the scope-fixed host, session cookies
+    carried across calls; exploit-class, approval-gated
+  strengths: >
+    expresses the long tail of app interaction the catalog can't enumerate; stateful (sessions);
+    scope-pinned and method-allowlisted; stdlib-only
+  limits: >
+    one request per call; GET-only reading is better served by http_fetch; the model must compose a
+    correct request (set arguments.method/path/headers/body); state-changing by nature, so gated
+requires: ["service"]
+produces: ["finding"]
+backend:
+  kind: subprocess
+  binary: python
+  # The model composes the request via action.arguments: method (allowlisted), path (-> {target_url}),
+  # headers (JSON object), body. {target_url} and {http_host_header} are scope-derived; {method} is
+  # allowlist-checked; {request_body_file}/{request_headers_file} carry the model's body/headers in
+  # temp files (option-injection safe); {session_file} is a per-host cookie jar for stateful chains.
+  argv_template:
+    - "{http_action}"
+    - "{target_url}"
+    - "--method"
+    - "{method}"
+    - "--host-header"
+    - "{http_host_header}"
+    - "--body-file"
+    - "{request_body_file}"
+    - "--headers-file"
+    - "{request_headers_file}"
+    - "--session-file"
+    - "{session_file}"
+    - "--max-bytes"
+    - "8000"
+  arguments:
+    target: {type: target, required: true}
+  output_parser: http_action_json
+  timeout_s: 120
+guidance: |
+  The model's generic HTTP action. Compose the request in action.arguments:
+    - method: one of GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS
+    - path:   the exact endpoint, e.g. /api/v1/invite/generate  (becomes the URL on the in-scope host)
+    - headers: a JSON object, e.g. {"Content-Type":"application/json"}  (Host is ignored — scope-fixed)
+    - body:   the request body (a string, or a JSON object which is sent as JSON text)
+    - form:   (instead of body) a JSON object of form fields, url-encoded and sent as
+              application/x-www-form-urlencoded — e.g. {"code":"...","email":"...","password":"..."}
+  If you set no Content-Type, one is inferred from the body (JSON object -> application/json, form ->
+  x-www-form-urlencoded) so the server can parse your fields; set it explicitly to override. The
+  response echoes back what you SENT (method, content-type, field names) so you can see why a request
+  was rejected (e.g. "fill in all fields") and fix the body or Content-Type on the next call. Cookies
+  persist per host, so log in with one call then re-use the session on the next. Use this to act on
+  what http_fetch read: call a discovered API, forge/redeem an invite, register, submit a login.
+  EXPLOIT-class: every call is approval-gated and runs through the sealed-lab executor.

@@ -8,9 +8,9 @@ authorized_by: jane.operator@example.com
 
 # Explicit allowlist — the ONLY targets the system may touch. Non-empty.
 allowlist:
-  - value: 10.129.3.20/32          # a whole subnet, all ports in scope
+  - value: 10.129.9.116/32          # a whole subnet, all ports in scope
     note: internal lab network
-  - value: 10.129.3.20            # a single host...
+  - value: 10.129.9.116            # a single host...
     ports: ["22", "80", "443", "8000-8100"]   # ...scoped to specific ports only
     note: web app server — only these ports authorized
   - value: app.lab.example      # a hostname (resolution is a separate explicit step)
