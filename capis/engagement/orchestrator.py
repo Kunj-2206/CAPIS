@@ -262,6 +262,12 @@ class EngagementOrchestrator:
     _CHURN_GRACE = 3          # early turns tolerate breadth-only; after this, breadth stops masking a stall
     _CHURN_STALL_CAP = 12     # breadth-only / empty for this many turns with NO chain advance -> drain
     _AXIS_EXHAUST = 4         # same semantic axis tried this many times with no advance -> exhausted
+    # Finding classes that mark concrete post-foothold work the model could pivot to: a reusable
+    # harvested credential, a privilege-escalation lead, command output, a local user/service map.
+    # Used ONLY to decide whether to keep a phase alive while such work remains — never to choose the
+    # next action. (The model still picks: try the web login, see it fail, move to the CVE lead.)
+    _ESCALATION_CLASSES = frozenset({
+        "privesc_lead", "harvested_credential", "command_result", "local_users", "local_service"})
     _PRODUCTIVITY_WINDOW = 6  # window for the "unproductive verdicts recently" score signal
 
     # -- entry point ---------------------------------------------------
@@ -305,10 +311,12 @@ class EngagementOrchestrator:
                 # frontier is in its context) instead of draining, bounded by the blocked-turn cap so
                 # a model that genuinely won't continue still terminates.
                 open_leads = self._open_leads()
-                if open_leads and self._blocked_streak < getattr(self.settings, "max_blocked_turns", 6):
+                esc = self._has_escalation_leads()
+                if (open_leads or esc) and self._blocked_streak < self._lead_cap():
+                    detail = (f"{len(open_leads)} unvisited KG lead(s) remain" if open_leads
+                              else "a foothold with unpursued escalation leads remains")
                     self._log_lifecycle(
-                        "continue", f"model said done but {len(open_leads)} unvisited KG lead(s) "
-                                    f"remain — keep exploring", phase)
+                        "continue", f"model said done but {detail} — keep exploring", phase)
                     self._record_no_progress(blocked=True)
                     continue
                 self._log_lifecycle("advance", f"model drained phase '{phase}'", phase)
@@ -600,12 +608,20 @@ class EngagementOrchestrator:
         if (result.status is ExecStatus.OK and not advanced
                 and self._iters_since_chain_advance >= self._CHURN_STALL_CAP
                 and not self.phases.is_terminal):
-            self._log_lifecycle(
-                "advance", f"attack chain stalled {self._iters_since_chain_advance} turns "
-                           f"(breadth only, no advance) drained phase '{self.phases.current}'",
-                self.phases.current)
-            self._drain_phase()
-            self._iters_since_chain_advance = 0
+            # While a foothold has surfaced escalation material still to pivot to, do NOT drain on
+            # breadth-only churn — give the model room to work the foothold (reuse a credential,
+            # chase a privesc/CVE lead) rather than ending the phase, bounded by a hard cap so it
+            # can't loop forever. Enumeration (no foothold yet) is unaffected, so the useful
+            # enum->exploit pivot still fires exactly as before.
+            if self._has_escalation_leads() and self._iters_since_chain_advance < self._CHURN_STALL_CAP * 2:
+                pass
+            else:
+                self._log_lifecycle(
+                    "advance", f"attack chain stalled {self._iters_since_chain_advance} turns "
+                               f"(breadth only, no advance) drained phase '{self.phases.current}'",
+                    self.phases.current)
+                self._drain_phase()
+                self._iters_since_chain_advance = 0
 
     def _note(self, action: ProposedAction, status: str, facts: int = 0) -> None:
         """Report a resolved action to the context manager's run-history, so next turn the model
@@ -636,6 +652,34 @@ class EngagementOrchestrator:
             except Exception:        # noqa: BLE001 — advisory, never breaks the loop
                 return []
         return []
+
+    def _has_escalation_leads(self) -> bool:
+        """True when the KG shows a foothold/access AND surfaced escalation material beyond the
+        foothold marker itself — i.e. there is still concrete post-foothold work to pivot to (a
+        credential to reuse elsewhere, a privesc/CVE lead, host facts to act on). A fact check over
+        the KG: it decides whether a phase stays ALIVE, it does not choose the action. The model is
+        free to try one path, see it fail, and move to another — this just keeps the run from being
+        cut off before it can."""
+        try:
+            data = self.kg.export() or {}
+        except Exception:            # noqa: BLE001 — advisory, never breaks the loop
+            return False
+        findings = data.get("findings") or []
+        classes = {str(f.get("vuln_class") or "") for f in findings if isinstance(f, dict)}
+        has_foothold = bool(data.get("accesses")) or "foothold" in classes
+        has_material = bool(classes & self._ESCALATION_CLASSES)
+        return has_foothold and has_material
+
+    def _lead_cap(self) -> int:
+        """Consecutive non-executing turns to tolerate before ending a phase. Normally small
+        (``max_blocked_turns``), but raised to the hard stale cap while there is still something
+        concrete to pursue — an open frontier lead OR a foothold with escalation material — so the
+        model gets room to pivot to it on its own. Bounded either way, so a stuck run still ends
+        (and the action budget remains the ultimate ceiling)."""
+        base = getattr(self.settings, "max_blocked_turns", 6)
+        if self._open_leads() or self._has_escalation_leads():
+            return max(base, getattr(self.settings, "max_stale_turns", 25))
+        return base
 
     def _record_effectiveness(self, action: ProposedAction, result, new_facts: int) -> None:
         if self.ledger is None:
@@ -682,7 +726,13 @@ class EngagementOrchestrator:
         drains the phase at ``stagnation_turns``. Either way, real progress elsewhere resets both."""
         if blocked:
             self._blocked_streak += 1
-            cap = getattr(self.settings, "max_blocked_turns", 6)
+            # Keep the phase alive while there is still something concrete to pursue — an open
+            # frontier lead, or a foothold with surfaced escalation material — so a run that keeps
+            # re-proposing one dead action (e.g. a web login that returns "User not found") still
+            # gets room to PIVOT to those leads on its own (e.g. move to a privesc/CVE lead).
+            # Bounded by the hard stale cap so a pure loop can never spin forever; the action budget
+            # remains the ultimate ceiling. This declines to END the phase; it never picks the pivot.
+            cap = self._lead_cap()
             if self._blocked_streak >= cap and not self.phases.is_terminal:
                 self._log_lifecycle(
                     "advance", f"too many non-executing turns ({self._blocked_streak}) drained "

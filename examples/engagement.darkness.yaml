@@ -13,7 +13,7 @@ authorized_by: kunj
 # tools, because HTB web apps are often virtual-host based and only serve the real site when the
 # Host header is the hostname. darkness.htb must resolve (your hosts-file entry) or it is skipped.
 allowlist:
-  - value: 10.129.9.116
+  - value: 10.129.229.66
     note: HTB box 2million.htb — all ports in scope
   - value: 2million.htb
     note: vhost for the web app (resolves via hosts file)

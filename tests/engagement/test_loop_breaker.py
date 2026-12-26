@@ -96,3 +96,51 @@ def test_distinct_responses_are_not_stalled(scenario):
     orch.run()
     assert len([c for c in ex.calls if c.tool_id == "enum_tool"]) == 6   # all ran; none stalled
     assert not orch._stalled
+
+
+# ---- lead-aware draining: keep the phase alive while there's unpursued escalation work ----------
+# Run cf9b1c23 drained the exploit phase on "too many non-executing turns (6)" while it held an SSH
+# admin foothold AND a privesc/CVE lead (the OverlayFS mail) — cutting it off before it could pivot
+# from the dead web-login loop to the escalation lead. The stop decision must stay alive while such
+# leads remain (bounded by the hard cap), WITHOUT choosing the pivot.
+from capis.state.knowledge_graph import KnowledgeGraph as _RealKG
+
+
+class _Settings:
+    max_blocked_turns = 6
+    max_stale_turns = 25
+
+
+def _probe():
+    o = EngagementOrchestrator.__new__(EngagementOrchestrator)
+    o.context_manager = None            # no frontier source -> _open_leads() == []
+    o.settings = _Settings()
+    return o
+
+
+def test_foothold_plus_escalation_material_keeps_phase_alive():
+    kg = _RealKG(); kg.observe_service("10.0.0.9", 80, product="nginx")
+    sid = kg.service_node_id("10.0.0.9", 80)
+    kg.observe_access("10.0.0.9", level="user")                    # a foothold
+    kg.observe_finding(sid, vuln_class="harvested_credential", detail="admin cred from .env", severity="info")
+    kg.observe_finding(sid, vuln_class="privesc_lead", detail="mail: OverlayFS/FUSE kernel CVE", severity="info")
+    o = _probe(); o.kg = kg
+    assert o._has_escalation_leads() is True
+    assert o._lead_cap() == 25            # raised from 6 -> room to pivot before the phase ends
+
+
+def test_routine_enum_findings_are_not_escalation_leads():
+    kg = _RealKG(); kg.observe_service("10.0.0.9", 80, product="nginx")
+    sid = kg.service_node_id("10.0.0.9", 80)
+    kg.observe_finding(sid, vuln_class="web_endpoint", detail="/login", severity="info")
+    o = _probe(); o.kg = kg
+    assert o._has_escalation_leads() is False
+    assert o._lead_cap() == 6             # no leads -> drains promptly, unchanged behaviour
+
+
+def test_bare_foothold_without_escalation_material_does_not_hold_phase():
+    kg = _RealKG(); kg.observe_service("10.0.0.9", 80, product="nginx")
+    sid = kg.service_node_id("10.0.0.9", 80)
+    kg.observe_finding(sid, vuln_class="foothold", detail="www-data", severity="info")
+    o = _probe(); o.kg = kg
+    assert o._has_escalation_leads() is False   # foothold marker alone is not "work remaining"

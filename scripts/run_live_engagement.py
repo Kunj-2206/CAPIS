@@ -70,6 +70,7 @@ from capis.tools.scanner_executor import ScannerExecutor
 from capis.tools.exploit_executor import OperatorExploitExecutor, SealedLabExecutor
 from capis.tools.dispatch_executor import DispatchExecutor
 from capis.output.raw_store import RawOutputStore, CapturingExecutor
+from capis.output.llm_log import LLMExchangeLog
 from capis.state import graph_export
 
 DEFAULT_CONFIG = ROOT / "examples" / "engagement.example.yaml"
@@ -208,7 +209,13 @@ def build(target: str, provider: str, config_path: Path,
     # BOTH live: a real model proposes, a real executor scans. `logger=print` makes every
     # turn's model decision (and any API error) visible, so a live run is plainly the model
     # deciding — and the _LoudAudit prints the gateway decision + nmap result each turn.
-    backend = build_api_backend(provider, logger=print)  # raises loud if the API key is unset
+    # Per-turn LLM I/O log: every model exchange (prompt in, raw reply out) appended to
+    # <run>/llm.jsonl, in call order, so a run can be audited turn by turn — what the model was
+    # actually shown vs. what it concluded. Observability only; it changes nothing the model sees.
+    llm_log = LLMExchangeLog(run_dir) if run_dir is not None else None
+    backend = build_api_backend(                         # raises loud if the API key is unset
+        provider, logger=print,
+        exchange_sink=(llm_log.record if llm_log is not None else None))
     model = HostedModelDecider(complete=backend.complete)   # the action-proposing decider seam
     # Two real executors behind one dispatcher. recon/enum -> scanner (runs nmap). exploit-class
     # -> SealedLabExecutor, which actually runs the approved, scope-verified exploit-tool argv as a
@@ -402,6 +409,7 @@ def main(argv=None) -> int:
     print(f"\nthis run's folder: {run_dir}")
     print(f"  events log : {log_path}")
     print(f"  raw output : {run_dir / 'raw'}  (full untruncated output per tool + manifest.jsonl)")
+    print(f"  llm log    : {run_dir / 'llm.jsonl'}  (every model turn — prompt in, raw reply out)")
     if gpaths:
         print(f"  graph (LLM): {gpaths.get('json')}")
         print(f"  graph (md) : {gpaths.get('markdown')}  — paste-ready for ChatGPT/Claude")
